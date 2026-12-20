@@ -399,6 +399,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
 
     /// Tokens currently in the KV cache.
     public var kvPosition: Int { kv.position }
+    public var kvHighWaterPosition: Int { kv.highWaterPosition }
+    public var kvMaxRewindTokens: Int { kv.maxRewindTokens }
 
     /// The runner's device, and a command buffer on its queue, for work
     /// that must run in order with the runner's own (a drafter's).
@@ -407,6 +409,21 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
 
     public func reset() {
         kv.reset()
+        prefillChunkState.markCommitted()
+    }
+
+    /// Drains pending GPU work and writes the target KV cache to `fd`.
+    public func writeKVSnapshot(to fd: Int32) throws -> Int {
+        let fence = try ctx.makeCommandBuffer()
+        fence.commit()
+        fence.waitUntilCompleted()
+        return try kv.writeSnapshot(to: fd)
+    }
+
+    /// Restores the target KV cache from `fd` and clears per-turn head state.
+    public func readKVSnapshot(from fd: Int32) throws {
+        hotHead = nil
+        try kv.readSnapshot(from: fd)
         prefillChunkState.markCommitted()
     }
 

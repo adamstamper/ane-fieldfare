@@ -93,6 +93,22 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
         if drafter.contextLength > position { try drafter.truncateContext(to: position) }
     }
 
+    /// Aligns both the target KV cursor and the drafter's context length with
+    /// `position` after generation finishes so the state can be snapshotted.
+    public func settleForSnapshot(at position: Int) throws {
+        accepted.removeAll()
+        chained = nil
+        plannedPlain = nil
+        if runner.kvPosition > position, runner.canRewind(to: position) {
+            try runner.rewind(to: position)
+        }
+        if drafter.contextLength > position {
+            try drafter.truncateContext(to: position)
+        } else if drafter.contextLength < position {
+            try catchUp(to: position)
+        }
+    }
+
     public func prefillChunked(tokens: ArraySlice<Int32>, startPosition: Int, outputMode: PrefillOutputMode,
                         config: PrefillRuntimeConfig, into logits: any MTLBuffer,
                         onProgress: (Int) -> Void) async throws -> PrefillResult {

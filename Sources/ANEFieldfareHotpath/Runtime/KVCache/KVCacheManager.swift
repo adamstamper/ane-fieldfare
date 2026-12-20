@@ -157,6 +157,61 @@ public final class KVCacheManager {
         }
     }
 
+    /// Writes the active K/V state (`0..<min(highWaterPosition, capacity)` per
+    /// layer) and cursors to `fd`. Returns the total bytes written.
+    public func writeSnapshot(to fd: Int32) throws -> Int {
+        try KVSnapshotIO.writeUInt64(fd: fd, UInt64(position))
+        try KVSnapshotIO.writeUInt64(fd: fd, UInt64(highWaterPosition))
+        try KVSnapshotIO.writeUInt64(fd: fd, UInt64(numLayers))
+        var total = 3 * MemoryLayout<UInt64>.size
+        for layer in 0..<numLayers {
+            let rows = min(highWaterPosition, capacityTokens[layer])
+            let bytes = rows * strides[layer]
+            try KVSnapshotIO.writeUInt64(fd: fd, UInt64(rows))
+            try KVSnapshotIO.writeUInt64(fd: fd, UInt64(strides[layer]))
+            total += 2 * MemoryLayout<UInt64>.size
+            if bytes > 0 {
+                try unsafe KVSnapshotIO.writeBytes(fd: fd, from: kBuffers[layer].contents(), count: bytes)
+                try unsafe KVSnapshotIO.writeBytes(fd: fd, from: vBuffers[layer].contents(), count: bytes)
+                total += 2 * bytes
+            }
+        }
+        return total
+    }
+
+    /// Restores K/V buffers and cursors from `fd`, validating layer geometry
+    /// against this cache's allocation.
+    public func readSnapshot(from fd: Int32) throws {
+        let savedPosition = Int(try KVSnapshotIO.readUInt64(fd: fd))
+        let savedHighWater = Int(try KVSnapshotIO.readUInt64(fd: fd))
+        let savedLayers = Int(try KVSnapshotIO.readUInt64(fd: fd))
+        guard savedLayers == numLayers,
+              savedPosition >= 0,
+              savedHighWater >= savedPosition,
+              savedHighWater <= maxContext else {
+            throw KVSnapshotError.invalidHeader(
+                "target KV header mismatch (pos=\(savedPosition) hw=\(savedHighWater) layers=\(savedLayers))")
+        }
+        if highWaterPosition > savedHighWater {
+            reset()
+        }
+        for layer in 0..<numLayers {
+            let rows = Int(try KVSnapshotIO.readUInt64(fd: fd))
+            let stride = Int(try KVSnapshotIO.readUInt64(fd: fd))
+            guard stride == strides[layer], rows >= 0, rows <= capacityTokens[layer] else {
+                throw KVSnapshotError.invalidHeader(
+                    "layer \(layer) geometry mismatch (rows=\(rows) stride=\(stride))")
+            }
+            let bytes = rows * stride
+            if bytes > 0 {
+                try unsafe KVSnapshotIO.readBytes(fd: fd, into: kBuffers[layer].contents(), count: bytes)
+                try unsafe KVSnapshotIO.readBytes(fd: fd, into: vBuffers[layer].contents(), count: bytes)
+            }
+        }
+        position = savedPosition
+        highWaterPosition = savedHighWater
+    }
+
     private func validateRange(start: Int, count: Int) {
         precondition(count >= 0, "count must be non-negative")
         precondition(start >= 0, "start must be non-negative")

@@ -158,6 +158,85 @@ public final class DFlashDrafter {
 
     public func reset() { setContext(0) }
 
+    /// Copies the drafter's private K/V caches through a temporary shared
+    /// staging buffer and writes them to `fd`. Returns bytes written.
+    public func writeSnapshot(to fd: Int32) throws -> Int {
+        let rowBytes = config.kvWidth * MemoryLayout<UInt16>.size
+        try KVSnapshotIO.writeUInt64(fd: fd, UInt64(contextLength))
+        try KVSnapshotIO.writeUInt64(fd: fd, UInt64(kCache.count))
+        var total = 2 * MemoryLayout<UInt64>.size
+
+        let maxBytes = kCache.indices.map { min(contextLength, cacheCapacity[$0]) * rowBytes }.max() ?? 0
+        let staging: (any MTLBuffer)? = maxBytes > 0
+            ? ctx.device.makeBuffer(length: maxBytes, options: .storageModeShared)
+            : nil
+        if maxBytes > 0, staging == nil {
+            throw DFlashError.invalidState("snapshot staging allocation failed")
+        }
+
+        for layer in kCache.indices {
+            let rows = min(contextLength, cacheCapacity[layer])
+            let bytes = rows * rowBytes
+            try KVSnapshotIO.writeUInt64(fd: fd, UInt64(rows))
+            try KVSnapshotIO.writeUInt64(fd: fd, UInt64(bytes))
+            total += 2 * MemoryLayout<UInt64>.size
+            guard bytes > 0, let staging else { continue }
+            for cache in [kCache[layer], vCache[layer]] {
+                let cb = try ctx.makeCommandBuffer()
+                guard let blit = cb.makeBlitCommandEncoder() else {
+                    throw KVSnapshotError.blitUnavailable
+                }
+                blit.copy(from: cache, sourceOffset: 0, to: staging, destinationOffset: 0, size: bytes)
+                blit.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                try unsafe KVSnapshotIO.writeBytes(fd: fd, from: staging.contents(), count: bytes)
+                total += bytes
+            }
+        }
+        return total
+    }
+
+    /// Restores the drafter's private K/V caches and `contextLength` from `fd`.
+    public func readSnapshot(from fd: Int32) throws {
+        let rowBytes = config.kvWidth * MemoryLayout<UInt16>.size
+        let savedLength = Int(try KVSnapshotIO.readUInt64(fd: fd))
+        let savedLayers = Int(try KVSnapshotIO.readUInt64(fd: fd))
+        guard savedLayers == kCache.count, savedLength >= 0, savedLength <= maxContext else {
+            throw KVSnapshotError.invalidHeader(
+                "drafter KV header mismatch (length=\(savedLength) layers=\(savedLayers))")
+        }
+        let maxBytes = kCache.indices.map { min(savedLength, cacheCapacity[$0]) * rowBytes }.max() ?? 0
+        let staging: (any MTLBuffer)? = maxBytes > 0
+            ? ctx.device.makeBuffer(length: maxBytes, options: .storageModeShared)
+            : nil
+        if maxBytes > 0, staging == nil {
+            throw DFlashError.invalidState("snapshot staging allocation failed")
+        }
+
+        for layer in kCache.indices {
+            let rows = Int(try KVSnapshotIO.readUInt64(fd: fd))
+            let bytes = Int(try KVSnapshotIO.readUInt64(fd: fd))
+            guard rows >= 0, rows <= cacheCapacity[layer], bytes == rows * rowBytes else {
+                throw KVSnapshotError.invalidHeader(
+                    "drafter layer \(layer) mismatch (rows=\(rows) bytes=\(bytes))")
+            }
+            guard bytes > 0, let staging else { continue }
+            for cache in [kCache[layer], vCache[layer]] {
+                try unsafe KVSnapshotIO.readBytes(fd: fd, into: staging.contents(), count: bytes)
+                let cb = try ctx.makeCommandBuffer()
+                guard let blit = cb.makeBlitCommandEncoder() else {
+                    throw KVSnapshotError.blitUnavailable
+                }
+                blit.copy(from: staging, sourceOffset: 0, to: cache, destinationOffset: 0, size: bytes)
+                blit.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+        }
+        setContext(savedLength)
+    }
+
     private func setContext(_ length: Int) {
         contextLength = length
         unsafe state.contents().storeBytes(of: UInt32(length), as: UInt32.self)

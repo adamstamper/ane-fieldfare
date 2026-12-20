@@ -44,6 +44,7 @@ public final class ModelEngine: CompletionEngine {
     /// cancelled request, whose cache state is unknown. Requests run one at a
     /// time, so this is never read and written concurrently.
     private var cached: (tokens: [Int32], path: String)?
+    private let snapshotStore = KVSnapshotStore()
 
     public var hasDrafter: Bool { drafter != nil }
 
@@ -102,11 +103,37 @@ public final class ModelEngine: CompletionEngine {
         // A chat re-sends its whole history: keep the prefix still cached and
         // prefill only what follows. Only on the path that wrote the cache —
         // a speculative request also needs the drafter's context rows, which
-        // other paths do not write.
-        var reuse = 0
+        // other paths do not write. When an unrelated request arrives, spill
+        // the active KV state to disk so returning chats can restore it.
+        var ramReuse = 0
         if let cached, cached.path == path {
             // The prompt's last token is always prefilled, for its seed.
-            reuse = min(zip(cached.tokens, promptIDs).prefix { $0.0 == $0.1 }.count, promptIDs.count - 1)
+            ramReuse = min(KVSnapshotStore.commonPrefixLength(cached.tokens, promptIDs), promptIDs.count - 1)
+        }
+        let ramValid = ramReuse > 0 && runner.canRewind(to: ramReuse)
+        let diskMatch = snapshotStore.bestMatch(for: promptIDs, path: path,
+                                                maxRewindTokens: runner.kvMaxRewindTokens)
+        var reuse = 0
+        if ramValid && (diskMatch == nil || ramReuse >= diskMatch!.match) {
+            if let prev = cached, prev.tokens.count >= snapshotStore.minTokens, ramReuse < snapshotStore.minTokens {
+                snapshotStore.save(tokens: prev.tokens, path: prev.path, runner: runner,
+                                   drafter: prev.path == "speculative" ? drafter : nil)
+            }
+            reuse = ramReuse
+        } else if let disk = diskMatch {
+            if let prev = cached {
+                snapshotStore.save(tokens: prev.tokens, path: prev.path, runner: runner,
+                                   drafter: prev.path == "speculative" ? drafter : nil,
+                                   preservingID: disk.entry.id)
+            }
+            if snapshotStore.restore(entry: disk.entry, matchTokens: disk.match, runner: runner,
+                                     drafter: disk.entry.hasDrafter ? drafter : nil),
+               runner.canRewind(to: disk.match) {
+                reuse = disk.match
+            }
+        } else if let prev = cached {
+            snapshotStore.save(tokens: prev.tokens, path: prev.path, runner: runner,
+                               drafter: prev.path == "speculative" ? drafter : nil)
         }
         cached = nil
         let result = try await runRawCompletion(
@@ -120,6 +147,9 @@ public final class ModelEngine: CompletionEngine {
             reusingPrefix: reuse,
             onProgress: onProgress)
         if result.kvBackedTokenIDs.count == result.kvPosition {
+            if let speculative {
+                try? speculative.settleForSnapshot(at: result.kvPosition)
+            }
             cached = (result.kvBackedTokenIDs, path)
         }
         return EngineCompletion(result: result, decodePath: path)
