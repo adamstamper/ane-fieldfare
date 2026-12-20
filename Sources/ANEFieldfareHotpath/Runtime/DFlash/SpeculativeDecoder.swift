@@ -104,7 +104,9 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
         if drafter.contextLength > startPosition { try drafter.truncateContext(to: startPosition) }
         try catchUp(to: startPosition)
         // A chunk's rows all land in the ring before the drafter reads them.
-        try setRing(rows: min(config.chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
+        // A text prompt longer than one chunk prefills layer by layer and
+        // reports progress once, at the end, so the ring must hold all of it.
+        try setRing(rows: max(min(config.chunkTokens, PrefillRuntimeConfig.maxChunkTokens), tokens.count))
         defer { try? setRing(rows: DFlashDrafter.baseFeatureRows) }
         // A prompt's tokens are likely drafts.
         drafter.hotVocabulary?.insert(tokens.map { UInt32(bitPattern: $0) })
