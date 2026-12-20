@@ -172,7 +172,7 @@ enum GemmaToolSchema {
             }
         }
 
-        var type = resolvedType!
+        var type = resolvedType ?? (isRoot ? "object" : "string")
         if isRoot { type = "object" }
         if !validTypes.contains(type) { type = "string" }
 

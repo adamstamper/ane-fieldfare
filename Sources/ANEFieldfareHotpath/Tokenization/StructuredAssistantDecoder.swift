@@ -16,6 +16,8 @@ public enum StructuredAssistantEvent: Equatable, Sendable {
 /// Splits a Gemma 4 generation, token by token, into visible text and tool
 /// calls. Thought-channel text is dropped; `<|tool_call>…<tool_call|>` spans
 /// are collected by token ID and parsed when they close.
+// SAFETY: Each decoder instance is owned and driven sequentially by a single
+// generation task (`OpenAIService`); no concurrent mutation occurs.
 public final class StructuredAssistantDecoder: @unchecked Sendable {
     private enum Channel {
         case thought
