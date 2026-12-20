@@ -60,7 +60,7 @@ import ANEFieldfareHotpath
 
     @Test func unsupportedChatContentIsRefusedClearly() {
         // Image content is refused end to end in ServerIntegrationTests.
-        #expect(refusal { try chat(#"{"messages":[{"role":"tool","content":"x","tool_call_id":"1"}]}"#) }?.status == 400)
+        #expect(refusal { try chat(#"{"messages":[{"role":"function","content":"x","name":"f"}]}"#) }?.status == 400)
         #expect(refusal { try chat(#"{"messages":[{"role":"assistant","content":null,"tool_calls":[]}]}"#) }?.status == 400)
         #expect(refusal { try chat(#"{"messages":[{"role":"wizard","content":"x"}]}"#) }?.status == 400)
         #expect(refusal { try chat(#"{"messages":[]}"#) }?.status == 400)
@@ -82,7 +82,7 @@ import ANEFieldfareHotpath
             ("{\(user),\"top_k\":1000}", "top_k"),
             ("{\(user),\"top_k\":0,\"top_p\":0.5,\"temperature\":1}", "top_p"),
             ("{\(user),\"repetition_penalty\":0}", "repetition_penalty"),
-            ("{\(user),\"tools\":[{\"type\":\"function\"}]}", "tools"),
+            ("{\(user),\"tools\":[{\"type\":\"function\"}]}", "tools[0]"),
             ("{\(user),\"response_format\":{\"type\":\"json_object\"}}", "response_format"),
             ("{\(user),\"presence_penalty\":0.5}", "presence_penalty"),
             ("{\(user),\"frequency_penalty\":1}", "frequency_penalty"),

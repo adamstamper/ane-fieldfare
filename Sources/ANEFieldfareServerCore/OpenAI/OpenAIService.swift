@@ -1,3 +1,4 @@
+import ANEFieldfareHotpath
 import Foundation
 import Synchronization
 
@@ -236,6 +237,7 @@ public struct OpenAIService: Sendable {
 enum GenerationEvent: Sendable {
     case started
     case text(String)
+    case toolCall(id: String, name: String, arguments: String)
     case finished(CompletionOutcome)
     case failed(any Error)
 }
@@ -265,13 +267,26 @@ struct Generation: Sendable {
         let prompt = prompt
         let parameters = parsed.parameters
         let connection = connection
+        let log = log
+        let requestID = envelope.id
         return await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 do {
                     let outcome = try await backend.complete(
                         prompt, parameters: parameters,
                         onStart: { sink.yield(.started) },
-                        onText: { sink.yield(.text($0)) })
+                        onEvent: { (event: StructuredAssistantEvent) in
+                            switch event {
+                            case .content(let text):
+                                sink.yield(.text(text))
+                            case .toolCall(let call):
+                                sink.yield(.toolCall(id: call.id, name: call.name, arguments: call.argumentsJSON))
+                            case .malformedToolCall(let raw, let reason):
+                                // Shown as text so the client sees what the model tried.
+                                log("[\(requestID)] malformed tool call (\(reason)): \(raw.prefix(200))")
+                                sink.yield(.text(raw))
+                            }
+                        })
                     sink.yield(.finished(outcome))
                 } catch {
                     sink.yield(.failed(error))
@@ -313,17 +328,20 @@ struct Generation: Sendable {
     /// Non-streaming: collect the text, answer once.
     private func respond(_ events: AsyncStream<GenerationEvent>) async -> HTTPDisposition {
         var text = ""
+        var calls: [ToolCallJSONOut] = []
         for await event in events {
             switch event {
             case .started:
                 break
             case .text(let delta):
                 text += delta
+            case .toolCall(let id, let name, let arguments):
+                calls.append(ToolCallJSONOut(index: nil, id: id, name: name, arguments: arguments))
             case .finished(let outcome):
                 logOutcome(outcome)
                 let body = CompletionBody(
                     envelope: envelope,
-                    choice: chat ? .message(text) : .text(text),
+                    choice: chat ? .message(text, toolCalls: calls) : .text(text),
                     finishReason: outcome.finishReason,
                     usage: UsageJSON(outcome),
                     encodeNullUsage: false,
@@ -370,10 +388,18 @@ struct Generation: Sendable {
             return await send(data)
         }
 
+        var callIndex = 0
         for await event in events {
             switch event {
             case .started:
                 guard await start() else { return .close }
+            case .toolCall(let id, let name, let arguments):
+                if !started, !(await start()) { return .close }
+                let call = ToolCallJSONOut(index: callIndex, id: id, name: name, arguments: arguments)
+                callIndex += 1
+                guard await send(chunk(.delta(role: nil, content: nil, toolCalls: [call]))) else {
+                    return .close
+                }
             case .text(let delta):
                 if !started, !(await start()) { return .close }
                 guard await send(chunk(chat ? .delta(role: nil, content: delta) : .text(delta))) else {

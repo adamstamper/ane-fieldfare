@@ -94,6 +94,23 @@ private struct ChatFields: Decodable {
     let messages: [ChatMessageJSON]
 }
 
+/// `tools` and `tool_choice`, decoded without key conversion: parameter
+/// schemas carry the client's own property names.
+private struct ToolFields: Decodable {
+    let tools: [ToolJSON]?
+}
+
+private struct ToolJSON: Decodable {
+    struct Function: Decodable {
+        let name: String
+        let description: String?
+        let parameters: JSONValue?
+    }
+
+    let type: String
+    let function: Function?
+}
+
 private struct CompletionFields: Decodable {
     let prompt: PromptField
     let echo: Bool?
@@ -124,6 +141,53 @@ private enum PromptField: Decodable {
 struct ChatMessageJSON: Decodable {
     let role: String
     let content: ChatContentJSON?
+    let toolCalls: [ToolCallJSON]?
+    let toolCallID: String?
+    let name: String?
+
+    enum CodingKeys: String, CodingKey {
+        case role, content, name
+        case toolCalls = "tool_calls"
+        case toolCallID = "tool_call_id"
+    }
+}
+
+/// An assistant tool call replayed in the history.
+struct ToolCallJSON: Decodable {
+    struct Function: Decodable {
+        let name: String
+        let arguments: ArgumentsJSON?
+    }
+
+    let id: String?
+    let function: Function
+}
+
+/// Arguments arrive as a JSON string (OpenAI) or, from some clients, as an object.
+enum ArgumentsJSON: Decodable {
+    case text(String)
+    case value(JSONValue)
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let text = try? container.decode(String.self) {
+            self = .text(text)
+        } else {
+            self = .value(try container.decode(JSONValue.self))
+        }
+    }
+
+    /// An object, or `.string` for text that is not JSON (replayed verbatim).
+    var value: JSONValue {
+        switch self {
+        case .value(let value):
+            return value
+        case .text(let text):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return .object([:]) }
+            return (try? JSONDecoder().decode(JSONValue.self, from: Data(trimmed.utf8))) ?? .string(text)
+        }
+    }
 }
 
 enum ChatContentJSON: Decodable {
@@ -162,16 +226,69 @@ public enum OpenAIRequestDecoder {
         }
     }
 
+    private static func decodePlain<T: Decodable>(_ type: T.Type, from body: Data) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: body)
+        } catch let error as DecodingError {
+            throw APIError.badRequest(describe(error), code: "invalid_json")
+        }
+    }
+
     public static func chat(_ body: Data, defaults: SamplingDefaults) throws -> CompletionRequest {
-        try refuseUnsupported(requireObject(body))
+        let object = try requireObject(body)
+        try refuseUnsupported(object)
         let common = try decode(CommonFields.self, from: body)
-        let chat = try decode(ChatFields.self, from: body)
-        let messages = try ChatPrompt.messages(from: chat.messages)
-        return try request(prompt: .chat(messages), common: common, defaults: defaults)
+        let chat = try decodePlain(ChatFields.self, from: body)
+        let tools = try functions(try decodePlain(ToolFields.self, from: body).tools ?? [],
+                                  choice: object["tool_choice"])
+        let replaysTools = chat.messages.contains { $0.role == "tool" || !($0.toolCalls ?? []).isEmpty }
+        guard !tools.isEmpty || replaysTools else {
+            let messages = try ChatPrompt.messages(from: chat.messages)
+            return try request(prompt: .chat(messages), common: common, defaults: defaults)
+        }
+        let messages = try ChatPrompt.messages(from: chat.messages, tools: true)
+        var result = try request(prompt: .toolChat(messages, tools), common: common, defaults: defaults)
+        result.parameters.toolNames = Set(tools.map(\.name))
+        return result
+    }
+
+    /// The declared functions the model may call, narrowed by `tool_choice`:
+    /// `"none"` declares none, a named function declares only it. `"auto"`
+    /// and `"required"` declare all (`required` cannot be enforced).
+    private static func functions(_ tools: [ToolJSON], choice: Any?) throws -> [GFTokenizer.FunctionDefinition] {
+        var definitions: [GFTokenizer.FunctionDefinition] = []
+        for (index, tool) in tools.enumerated() {
+            let param = "tools[\(index)]"
+            guard tool.type == "function", let function = tool.function else {
+                throw APIError.badRequest("\(param): only function tools are supported", param: param)
+            }
+            guard GemmaToolCallParser.isRepresentableObjectKey(function.name) else {
+                throw APIError.badRequest("\(param): invalid function name '\(function.name)'", param: param)
+            }
+            definitions.append(GFTokenizer.FunctionDefinition(
+                name: function.name,
+                description: function.description ?? "",
+                parameters: GemmaToolSchema.normalizeRoot(function.parameters)))
+        }
+        switch choice {
+        case let mode as String where mode == "none":
+            return []
+        case let object as [String: Any]:
+            guard let function = object["function"] as? [String: Any], let name = function["name"] as? String else {
+                return definitions
+            }
+            let chosen = definitions.filter { $0.name == name }
+            guard !chosen.isEmpty else {
+                throw APIError.badRequest("tool_choice names '\(name)', which is not in tools", param: "tool_choice")
+            }
+            return chosen
+        default:
+            return definitions
+        }
     }
 
     public static func completion(_ body: Data, defaults: SamplingDefaults) throws -> CompletionRequest {
-        try refuseUnsupported(requireObject(body))
+        try refuseUnsupported(requireObject(body), chat: false)
         let common = try decode(CommonFields.self, from: body)
         let fields = try decode(CompletionFields.self, from: body)
         if fields.echo == true {
@@ -216,11 +333,11 @@ public enum OpenAIRequestDecoder {
     }
 
     /// Fields this server cannot honour, refused unless they hold the value
-    /// that asks for nothing: tools, a structured response format, and
-    /// presence or frequency penalties.
-    private static func refuseUnsupported(_ object: [String: Any]) throws {
-        if let tools = object["tools"] as? [Any], !tools.isEmpty {
-            throw APIError.badRequest("tools are not supported", param: "tools")
+    /// that asks for nothing: a structured response format, and presence or
+    /// frequency penalties. Tools are only supported on chat completions.
+    private static func refuseUnsupported(_ object: [String: Any], chat: Bool = true) throws {
+        if !chat, let tools = object["tools"] as? [Any], !tools.isEmpty {
+            throw APIError.badRequest("tools are only supported on /v1/chat/completions", param: "tools")
         }
         if let format = object["response_format"] as? [String: Any], format["type"] as? String != "text" {
             throw APIError.badRequest("response_format other than text is not supported", param: "response_format")
@@ -329,20 +446,25 @@ public enum ChatPrompt {
     /// Text parts are joined without a separator, as the CLI's
     /// `--messages-file` joins them. Leading `system`/`developer` messages
     /// merge into one system turn, separated by a blank line; the Gemma
-    /// template has one system turn, first. Image, audio and tool content is
-    /// refused: this server serves text.
-    static func messages(from rows: [ChatMessageJSON]) throws -> [GFTokenizer.Message] {
+    /// template has one system turn, first. Image and audio content is
+    /// refused: this server serves text. With `tools`, assistant tool calls
+    /// and `tool` results are kept for the bundled Jinja template; without,
+    /// they are refused.
+    static func messages(from rows: [ChatMessageJSON], tools: Bool = false) throws -> [GFTokenizer.Message] {
         guard !rows.isEmpty else {
             throw APIError.badRequest("messages must not be empty", param: "messages")
         }
         var system: [String] = []
         var turns: [GFTokenizer.Message] = []
+        var callNames: [String: String] = [:]
         for (index, row) in rows.enumerated() {
             let param = "messages[\(index)]"
             let text: String
             switch row.content {
+            case nil where tools && ((row.role == "assistant" && !(row.toolCalls ?? []).isEmpty) || row.role == "tool"):
+                text = ""
             case nil:
-                throw APIError.badRequest("\(param) has no content (tool calls are not supported)", param: param)
+                throw APIError.badRequest("\(param) has no content", param: param)
             case .text(let value)?:
                 text = value
             case .parts(let parts)?:
@@ -372,11 +494,22 @@ public enum ChatPrompt {
                 system.append(text)
             case "user":
                 turns.append(GFTokenizer.Message(role: .user, content: text))
+            case "assistant" where tools:
+                let calls = (row.toolCalls ?? []).enumerated().map { callIndex, call in
+                    let id = call.id ?? "call_\(index)_\(callIndex)"
+                    callNames[id] = call.function.name
+                    return GFTokenizer.HistoricalToolCall(
+                        id: id, name: call.function.name, arguments: call.function.arguments?.value ?? .object([:]))
+                }
+                turns.append(GFTokenizer.Message(role: .assistant, content: text, toolCalls: calls))
             case "assistant":
                 turns.append(GFTokenizer.Message(role: .assistant, content: text))
+            case "tool" where tools:
+                let name = row.name ?? row.toolCallID.flatMap { callNames[$0] }
+                turns.append(GFTokenizer.Message(role: .tool, content: text, toolCallID: row.toolCallID, name: name))
             case "tool", "function":
                 throw APIError(status: 400, code: "unsupported_content", param: param,
-                               message: "tool messages are not supported by this server")
+                               message: "tool messages need the tool call they answer")
             default:
                 throw APIError.badRequest("\(param) has unknown role '\(row.role)'", param: param)
             }

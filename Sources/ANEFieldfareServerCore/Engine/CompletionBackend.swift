@@ -5,6 +5,9 @@ public import ANEFieldfareHotpath
 public enum PromptSource: Sendable, Equatable {
     /// Chat turns, rendered with the Gemma chat template.
     case chat([GFTokenizer.Message])
+    /// Chat turns with declared tools or replayed tool calls, rendered with
+    /// the checkpoint's bundled Jinja template.
+    case toolChat([GFTokenizer.Message], [GFTokenizer.FunctionDefinition])
     /// Raw completion text; `<bos>` is prepended, as the CLI's `--prompt`.
     case text(String)
     /// Token IDs, used verbatim.
@@ -40,11 +43,15 @@ public struct CompletionParameters: Sendable, Equatable {
     public var maxTokens: Int?
     public var sampling: SamplingParameters
     public var stop: [String]
+    /// The declared tools. Non-nil splits the output into text and tool
+    /// calls (and drops thought-channel text); nil streams it as text.
+    public var toolNames: Set<String>?
 
-    public init(maxTokens: Int?, sampling: SamplingParameters, stop: [String]) {
+    public init(maxTokens: Int?, sampling: SamplingParameters, stop: [String], toolNames: Set<String>? = nil) {
         self.maxTokens = maxTokens
         self.sampling = sampling
         self.stop = stop
+        self.toolNames = toolNames
     }
 
     /// The loop's configuration for `promptTokens` prompt tokens in a
@@ -67,6 +74,7 @@ public struct CompletionParameters: Sendable, Equatable {
 public enum FinishReason: String, Sendable, Equatable {
     case stop
     case length
+    case toolCalls = "tool_calls"
 }
 
 extension FinishReason {
@@ -145,12 +153,13 @@ public protocol CompletionBackend: Sendable {
     /// leaves no room to generate (413).
     func prepare(_ prompt: PromptSource) throws -> PreparedPrompt
     /// Waits its turn, then generates. `onStart` runs once the model is this
-    /// request's; `onText` receives the visible text in order, with stop
-    /// strings already applied. Throws `APIError.busy` when the line is full
+    /// request's; `onEvent` receives the visible text in order, with stop
+    /// strings already applied, and with `parameters.toolNames` set, tool
+    /// calls as they close. Throws `APIError.busy` when the line is full
     /// and `CancellationError` when the task is cancelled.
     func complete(_ prompt: PreparedPrompt, parameters: CompletionParameters,
                   onStart: @Sendable () -> Void,
-                  onText: @Sendable (String) -> Void) async throws -> CompletionOutcome
+                  onEvent: @Sendable (StructuredAssistantEvent) -> Void) async throws -> CompletionOutcome
 }
 
 /// One loaded model: owns the GPU state of one generation at a time.
@@ -225,6 +234,12 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
                 throw APIError.badRequest("\(error)", param: "messages")
             }
             ids = tokenizer.encode(rendered, addBOS: false)
+        case .toolChat(let messages, let tools):
+            do {
+                ids = try tokenizer.encodeToolChat(messages: messages, tools: tools)
+            } catch {
+                throw APIError.badRequest("\(error)", param: "messages")
+            }
         case .text(let text):
             guard !text.isEmpty else { throw APIError.badRequest("prompt must not be empty", param: "prompt") }
             ids = tokenizer.encode(text, addBOS: true)
@@ -245,7 +260,7 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
 
     public func complete(_ prompt: PreparedPrompt, parameters: CompletionParameters,
                          onStart: @Sendable () -> Void,
-                         onText: @Sendable (String) -> Void) async throws -> CompletionOutcome {
+                         onEvent: @Sendable (StructuredAssistantEvent) -> Void) async throws -> CompletionOutcome {
         let config = parameters.generationConfig(promptTokens: prompt.tokenIDs.count, maxContext: maxContext)
         do {
             try config.validate()
@@ -262,18 +277,32 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
         try Task.checkCancellation()
         let engine = cell.engine
         onStart()
+        let decoder = parameters.toolNames.map {
+            StructuredAssistantDecoder(tokenizer: tokenizer, allowedTools: $0)
+        }
         let completion = try await engine.complete(promptIDs: prompt.tokenIDs, config: config) { progress in
             switch progress {
-            case .token(_, _, let delta) where !delta.isEmpty: onText(delta)
-            case .tail(let tail) where !tail.isEmpty: onText(tail)
+            case .token(_, let id, let delta):
+                if let decoder {
+                    decoder.consume(tokenID: id, delta: delta).forEach(onEvent)
+                } else if !delta.isEmpty {
+                    onEvent(.content(delta))
+                }
+            case .tail(let tail):
+                if let decoder {
+                    decoder.consumeTail(tail).forEach(onEvent)
+                } else if !tail.isEmpty {
+                    onEvent(.content(tail))
+                }
             default: break
             }
         }
+        decoder?.finish().forEach(onEvent)
         let result = completion.result
         var outcome = CompletionOutcome(
             promptTokens: prompt.tokenIDs.count,
             completionTokens: result.newTokens,
-            finishReason: FinishReason(result.reason),
+            finishReason: decoder?.hasToolCalls == true ? .toolCalls : FinishReason(result.reason),
             prefillSeconds: result.prefillSeconds,
             decodeSeconds: result.decodeSeconds,
             decodePath: completion.decodePath)

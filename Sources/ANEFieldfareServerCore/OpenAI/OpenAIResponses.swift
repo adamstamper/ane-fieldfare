@@ -88,12 +88,44 @@ private enum ChoiceKeys: String, CodingKey {
 private struct MessageJSON: Encodable {
     let role: String?
     let content: String?
+    /// A whole message that only calls tools carries `"content": null`.
+    var nullContent = false
+    var toolCalls: [ToolCallJSONOut]? = nil
 
     func encode(to encoder: any Encoder) throws {
-        enum Keys: String, CodingKey { case role, content }
+        enum Keys: String, CodingKey {
+            case role, content
+            case toolCalls = "tool_calls"
+        }
         var container = encoder.container(keyedBy: Keys.self)
         try container.encodeIfPresent(role, forKey: .role)
-        try container.encodeIfPresent(content, forKey: .content)
+        if let content {
+            try container.encode(content, forKey: .content)
+        } else if nullContent {
+            try container.encodeNil(forKey: .content)
+        }
+        try container.encodeIfPresent(toolCalls, forKey: .toolCalls)
+    }
+}
+
+/// One tool call: whole in a message, or one per delta when streamed (with
+/// its `index`).
+struct ToolCallJSONOut: Encodable, Sendable {
+    let index: Int?
+    let id: String
+    let name: String
+    let arguments: String
+
+    func encode(to encoder: any Encoder) throws {
+        enum Keys: String, CodingKey { case index, id, type, function }
+        enum FunctionKeys: String, CodingKey { case name, arguments }
+        var container = encoder.container(keyedBy: Keys.self)
+        try container.encodeIfPresent(index, forKey: .index)
+        try container.encode(id, forKey: .id)
+        try container.encode("function", forKey: .type)
+        var function = container.nestedContainer(keyedBy: FunctionKeys.self, forKey: .function)
+        try function.encode(name, forKey: .name)
+        try function.encode(arguments, forKey: .arguments)
     }
 }
 
@@ -102,9 +134,9 @@ private struct MessageJSON: Encodable {
 struct CompletionBody: Encodable {
     enum Choice {
         /// `chat.completion`: the whole message.
-        case message(String)
+        case message(String, toolCalls: [ToolCallJSONOut] = [])
         /// `chat.completion.chunk`: a delta, optionally with the role.
-        case delta(role: String?, content: String?)
+        case delta(role: String?, content: String?, toolCalls: [ToolCallJSONOut]? = nil)
         /// `text_completion`, whole or streamed.
         case text(String)
         /// A usage-only chunk: `choices` is empty.
@@ -132,10 +164,13 @@ struct CompletionBody: Encodable {
             var entry = choices.nestedContainer(keyedBy: ChoiceKeys.self)
             try entry.encode(0, forKey: .index)
             switch choice {
-            case .message(let content):
+            case .message(let content, let toolCalls) where !toolCalls.isEmpty:
+                try entry.encode(MessageJSON(role: "assistant", content: content.isEmpty ? nil : content,
+                                             nullContent: true, toolCalls: toolCalls), forKey: .message)
+            case .message(let content, _):
                 try entry.encode(MessageJSON(role: "assistant", content: content), forKey: .message)
-            case .delta(let role, let content):
-                try entry.encode(MessageJSON(role: role, content: content), forKey: .delta)
+            case .delta(let role, let content, let toolCalls):
+                try entry.encode(MessageJSON(role: role, content: content, toolCalls: toolCalls), forKey: .delta)
             case .text(let text):
                 try entry.encode(text, forKey: .text)
             case .none:
