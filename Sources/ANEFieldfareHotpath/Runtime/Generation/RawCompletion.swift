@@ -76,6 +76,7 @@ public func runRawCompletion(producer: some LogitProducer,
                              scratch: RawCompletionScratch,
                              prefillConfig requestedPrefillConfig: PrefillRuntimeConfig = .defaultChunked,
                              reusingPrefix: Int = 0,
+                             prefixCheckpoint: (length: Int, onReached: () -> Void)? = nil,
                              shouldStop: () -> Bool = { false },
                              onProgress: (RawDecodeProgress) -> Void) async throws -> RawDecodeResult {
     try config.validate()
@@ -176,17 +177,36 @@ public func runRawCompletion(producer: some LogitProducer,
             throw PrefillError.chunkedUnsupported(
                 "chunked prefill requires a ChunkedPrefillRunner-backed runtime")
         }
-        let result = try await chunked.prefillChunked(tokens: prefillTokens,
-                                                      startPosition: position,
+        if let checkpoint = prefixCheckpoint,
+           checkpoint.length > position,
+           checkpoint.length < promptIds.count {
+            let prefixStart = position
+            let prefixSlice = promptIds[prefixStart..<checkpoint.length]
+            let prefixResult = try await chunked.prefillChunked(
+                tokens: prefixSlice,
+                startPosition: prefixStart,
+                outputMode: .greedyIfAvailable,
+                config: prefillConfig,
+                into: scratch.logits) { done in
+                onProgress(.prefill(done: prefixStart + done, total: promptIds.count))
+            }
+            position = prefixResult.newPosition
+            history.append(contentsOf: prefixSlice)
+            checkpoint.onReached()
+        }
+        let remainingStart = position
+        let remainingTokens = promptIds[remainingStart...]
+        let result = try await chunked.prefillChunked(tokens: remainingTokens,
+                                                      startPosition: remainingStart,
                                                       outputMode: outputMode,
                                                       config: prefillConfig,
                                                       into: scratch.logits) { done in
-            onProgress(.prefill(done: reused + done, total: promptIds.count))
+            onProgress(.prefill(done: remainingStart + done, total: promptIds.count))
         }
         try checkSeed(result.seed, path: "chunked")
         position = result.newPosition
         prefillSeed = result.seed
-        history.append(contentsOf: prefillTokens)
+        history.append(contentsOf: remainingTokens)
     case (.none, _):
         for t in prefillTokens {
             try Task.checkCancellation()

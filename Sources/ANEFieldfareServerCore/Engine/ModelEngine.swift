@@ -114,7 +114,8 @@ public final class ModelEngine: CompletionEngine {
         let diskMatch = snapshotStore.bestMatch(for: promptIDs, path: path,
                                                 maxRewindTokens: runner.kvMaxRewindTokens)
         var reuse = 0
-        if ramValid && (diskMatch == nil || ramReuse >= diskMatch!.match) {
+        let ramBeatsDisk = diskMatch.map { ramReuse >= $0.match } ?? true
+        if ramValid && ramBeatsDisk {
             if let prev = cached, prev.tokens.count >= snapshotStore.minTokens, ramReuse < snapshotStore.minTokens {
                 snapshotStore.save(tokens: prev.tokens, path: prev.path, runner: runner,
                                    drafter: prev.path == "speculative" ? drafter : nil)
@@ -136,6 +137,23 @@ public final class ModelEngine: CompletionEngine {
                                drafter: prev.path == "speculative" ? drafter : nil)
         }
         cached = nil
+
+        // When prefilling past a large static system+tools turn that isn't
+        // already snapshotted, checkpoint right at `<turn|>` so brand-new chats
+        // sharing the same system/tools prefix restore in <1s instead of cold-prefilling.
+        var prefixCheckpoint: (length: Int, onReached: () -> Void)?
+        if snapshotStore.maxPrefixSlots > 0,
+           let prefixEnd = systemPrefixEnd(in: promptIDs),
+           reuse < prefixEnd,
+           !snapshotStore.hasExactPrefix(tokens: promptIDs[..<prefixEnd], path: path) {
+            let prefixTokens = Array(promptIDs[..<prefixEnd])
+            let saveDrafter = path == "speculative" ? drafter : nil
+            prefixCheckpoint = (length: prefixEnd, onReached: {
+                self.snapshotStore.save(tokens: prefixTokens, path: path, kind: .prefix,
+                                        runner: self.runner, drafter: saveDrafter)
+            })
+        }
+
         let result = try await runRawCompletion(
             producer: producer,
             tokenizer: tokenizer,
@@ -145,6 +163,7 @@ public final class ModelEngine: CompletionEngine {
             scratch: scratch,
             prefillConfig: prefill,
             reusingPrefix: reuse,
+            prefixCheckpoint: prefixCheckpoint,
             onProgress: onProgress)
         if result.kvBackedTokenIDs.count == result.kvPosition {
             if let speculative {
@@ -153,5 +172,17 @@ public final class ModelEngine: CompletionEngine {
             cached = (result.kvBackedTokenIDs, path)
         }
         return EngineCompletion(result: result, decodePath: path)
+    }
+
+    /// Returns the exclusive token index right after the initial `<|turn>system\n...<turn|>`
+    /// block when that block is large enough to be worth sharing across chats.
+    private func systemPrefixEnd(in promptIDs: [Int32]) -> Int? {
+        guard promptIDs.count > snapshotStore.minTokens else { return nil }
+        let header = tokenizer.decode(Array(promptIDs.prefix(6)), skipSpecialTokens: false)
+        guard header.contains("<|turn>system\n") else { return nil }
+        guard let endIdx = promptIDs.firstIndex(of: tokenizer.endOfTurnID) else { return nil }
+        let end = endIdx + 1
+        guard end >= snapshotStore.minTokens, end < promptIDs.count else { return nil }
+        return end
     }
 }
