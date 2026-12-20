@@ -107,8 +107,32 @@ public struct GFTokenizer: Sendable {
         }
         let tokenizerData = try await hub.tokenizerData
         let underlying = try AutoTokenizer.from(
-            tokenizerConfig: tokenizerConfig, tokenizerData: tokenizerData)
+            tokenizerConfig: preservingNullToolArguments(in: tokenizerConfig),
+            tokenizerData: tokenizerData)
         return try GFTokenizer(tokenizer: underlying, tokenizerData: tokenizerData)
+    }
+
+    /// The pinned template otherwise renders Jinja's null as an empty value
+    /// when replaying tool calls. Apply the upstream null branch in memory.
+    /// (From TurboFieldfare.)
+    static func preservingNullToolArguments(in tokenizerConfig: Config) -> Config {
+        let legacy = """
+        {%- macro format_argument(argument, escape_keys=True) -%}
+            {%- if argument is string -%}
+        """
+        guard var template = tokenizerConfig.chatTemplate.string(),
+              let legacyBranch = template.range(of: legacy),
+              var config = tokenizerConfig.dictionary() else {
+            return tokenizerConfig
+        }
+        template.replaceSubrange(legacyBranch, with: """
+        {%- macro format_argument(argument, escape_keys=True) -%}
+            {%- if argument is none -%}
+                {{- 'null' -}}
+            {%- elif argument is string -%}
+        """)
+        config["chat_template"] = .init(template)
+        return Config(config)
     }
 
     private static func hasTokenizerJSON(in folder: URL) -> Bool {
@@ -245,13 +269,51 @@ public struct GFTokenizer: Sendable {
     // MARK: - Chat template
 
     public enum Role: String, Sendable { case system, developer, user, assistant, tool }
+    /// An assistant tool call replayed from the conversation history.
+    public struct HistoricalToolCall: Sendable, Equatable {
+        public let id: String
+        public let name: String
+        /// An object, or `.string` holding arguments that were not valid JSON
+        /// (the template then replays the text verbatim).
+        public let arguments: JSONValue
+
+        public init(id: String, name: String, arguments: JSONValue) {
+            self.id = id
+            self.name = name
+            self.arguments = arguments
+        }
+    }
+
+    /// A function the model may call, with a template-safe parameter schema.
+    public struct FunctionDefinition: Sendable, Equatable {
+        public let name: String
+        public let description: String
+        public let parameters: JSONValue
+
+        public init(name: String, description: String, parameters: JSONValue) {
+            self.name = name
+            self.description = description
+            self.parameters = parameters
+        }
+    }
+
     public struct Message: Sendable, Equatable {
         public let role: Role
         public let content: String?
+        public let toolCalls: [HistoricalToolCall]
+        public let toolCallID: String?
+        public let name: String?
 
-        public init(role: Role, content: String?) {
+        public init(role: Role,
+                    content: String?,
+                    toolCalls: [HistoricalToolCall] = [],
+                    toolCallID: String? = nil,
+                    name: String? = nil) {
             self.role = role
             self.content = content
+            self.toolCalls = toolCalls
+            self.toolCallID = toolCallID
+            self.name = name
         }
     }
 
@@ -288,12 +350,43 @@ public struct GFTokenizer: Sendable {
 
     /// Renders through the checkpoint's bundled `chat_template.jinja`, which
     /// the text-only template above does not cover: developer and tool roles.
-    public func encodeToolChat(messages: [Message]) throws -> [Int32] {
+    /// With `tools`, declares them in the system turn and replays assistant
+    /// tool calls and `tool` results the way Gemma 4 was trained on them.
+    public func encodeToolChat(messages: [Message],
+                               tools: [FunctionDefinition] = []) throws -> [Int32] {
         guard tokenizer.hasChatTemplate else {
             throw GFTokenizerError.missingToolTemplate
         }
-        let upstreamMessages: [Tokenizers.Message] = messages.map { message in
-            ["role": message.role.rawValue, "content": message.content]
+        let upstreamMessages: [Tokenizers.Message] = try messages.map { message in
+            var value: Tokenizers.Message = [
+                "role": message.role.rawValue,
+                "content": message.content,
+            ]
+            if !message.toolCalls.isEmpty {
+                value["tool_calls"] = try message.toolCalls.map { call -> [String: any Sendable] in
+                    [
+                        "id": call.id,
+                        "type": "function",
+                        "function": [
+                            "name": call.name,
+                            "arguments": try call.arguments.jinjaSendableValue(),
+                        ] as [String: any Sendable],
+                    ]
+                }
+            }
+            if let toolCallID = message.toolCallID { value["tool_call_id"] = toolCallID }
+            if let name = message.name { value["name"] = name }
+            return value
+        }
+        let upstreamTools: [ToolSpec] = try tools.map { tool in
+            [
+                "type": "function",
+                "function": [
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": try tool.parameters.jinjaSendableValue(),
+                ] as [String: any Sendable],
+            ]
         }
         return try tokenizer.applyChatTemplate(
             messages: upstreamMessages,
@@ -301,7 +394,7 @@ public struct GFTokenizer: Sendable {
             addGenerationPrompt: true,
             truncation: false,
             maxLength: nil,
-            tools: [ToolSpec](),
+            tools: upstreamTools,
             additionalContext: ["enable_thinking": false]
         ).map(Int32.init)
     }
