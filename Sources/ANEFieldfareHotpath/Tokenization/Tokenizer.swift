@@ -106,8 +106,10 @@ public struct GFTokenizer: Sendable {
             throw GFTokenizerError.missingTokenizerConfig
         }
         let tokenizerData = try await hub.tokenizerData
+        let patchedConfig = preservingEmptyThoughtOnPastModelTurns(
+            in: preservingNullToolArguments(in: tokenizerConfig))
         let underlying = try AutoTokenizer.from(
-            tokenizerConfig: preservingNullToolArguments(in: tokenizerConfig),
+            tokenizerConfig: patchedConfig,
             tokenizerData: tokenizerData)
         return try GFTokenizer(tokenizer: underlying, tokenizerData: tokenizerData)
     }
@@ -130,6 +132,31 @@ public struct GFTokenizer: Sendable {
             {%- if argument is none -%}
                 {{- 'null' -}}
             {%- elif argument is string -%}
+        """)
+        config["chat_template"] = .init(template)
+        return Config(config)
+    }
+
+    /// Keep the empty thought block (`<|channel>thought\n<channel|>`) on past
+    /// model turns when thinking is disabled, matching what the generation
+    /// prompt emitted when those turns were decoded. Without this, every
+    /// multi-turn follow-up diverges 4 tokens before the previous reply and
+    /// re-prefills the whole assistant message.
+    static func preservingEmptyThoughtOnPastModelTurns(in tokenizerConfig: Config) -> Config {
+        let target = """
+                {{- '<|channel>thought\\n' + thinking_text + '\\n<channel|>' -}}
+            {%- endif -%}
+        """
+        guard var template = tokenizerConfig.chatTemplate.string(),
+              let branch = template.range(of: target),
+              var config = tokenizerConfig.dictionary() else {
+            return tokenizerConfig
+        }
+        template.replaceSubrange(branch, with: """
+                {{- '<|channel>thought\\n' + thinking_text + '\\n<channel|>' -}}
+            {%- elif role == 'model' and not continue_same_model_turn and not enable_thinking | default(false) -%}
+                {{- '<|channel>thought\\n<channel|>' -}}
+            {%- endif -%}
         """)
         config["chat_template"] = .init(template)
         return Config(config)

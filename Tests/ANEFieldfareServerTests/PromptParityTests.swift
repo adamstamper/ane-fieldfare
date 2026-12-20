@@ -65,4 +65,36 @@ private final class IdleEngine: CompletionEngine {
         let error = #expect(throws: APIError.self) { try backend(tokenizer, maxContext: 4).prepare(.text(text)) }
         #expect(error?.status == 413)
     }
+
+    /// Multi-turn `.toolChat` preserves the empty thought block on past model
+    /// turns so the previous assistant reply stays a strict prefix of turn 2.
+    @Test func toolChatReplaysEmptyThoughtForPrefixCaching() async throws {
+        let tokenizer = try await GFTokenizer.load()
+        let tool = GFTokenizer.FunctionDefinition(
+            name: "ping",
+            description: "Ping a host",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object(["host": .object(["type": .string("string")])]),
+                "required": .array([.string("host")]),
+            ]))
+        let turn1 = try tokenizer.encodeToolChat(
+            messages: [
+                .init(role: .system, content: "You are concise."),
+                .init(role: .user, content: "Say hello."),
+            ],
+            tools: [tool])
+        let reply = "Hello there!"
+        let replyIDs = tokenizer.encode(reply, addBOS: false)
+        let turn2 = try tokenizer.encodeToolChat(
+            messages: [
+                .init(role: .system, content: "You are concise."),
+                .init(role: .user, content: "Say hello."),
+                .init(role: .assistant, content: reply),
+                .init(role: .user, content: "Now say goodbye."),
+            ],
+            tools: [tool])
+        #expect(Array(turn2.prefix(turn1.count)) == turn1)
+        #expect(Array(turn2[turn1.count..<(turn1.count + replyIDs.count)]) == replyIDs)
+    }
 }
