@@ -179,4 +179,34 @@ import ANEFieldfareHotpath
             return
         }
     }
+
+    @Test func canonicalizesToolAndRequiredOrderForPrefixCaching() throws {
+        let bodyA = """
+        {
+          "tools": [
+            {"type": "function", "function": {"name": "weather__get", "parameters": {"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "string"}}, "required": ["b", "a"]}}},
+            {"type": "function", "function": {"name": "location__get", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}}
+          ],
+          "messages": [{"role": "user", "content": "Hi"}]
+        }
+        """
+        let bodyB = """
+        {
+          "tools": [
+            {"type": "function", "function": {"name": "location__get", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "weather__get", "parameters": {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "required": ["a", "b"]}}}
+          ],
+          "messages": [{"role": "user", "content": "Hi"}]
+        }
+        """
+        let reqA = try OpenAIRequestDecoder.chat(Data(bodyA.utf8), defaults: defaults)
+        let reqB = try OpenAIRequestDecoder.chat(Data(bodyB.utf8), defaults: defaults)
+        #expect(reqA.prompt == reqB.prompt)
+        guard case .toolChat(_, let tools) = reqA.prompt else {
+            Issue.record("expected .toolChat")
+            return
+        }
+        #expect(tools.map(\.name) == ["location__get", "weather__get"])
+        #expect(tools[1].parameters.objectValue?["required"] == .array([.string("a"), .string("b")]))
+    }
 }

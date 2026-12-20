@@ -270,6 +270,9 @@ public enum OpenAIRequestDecoder {
                 description: function.description ?? "",
                 parameters: GemmaToolSchema.normalizeRoot(function.parameters)))
         }
+        // Canonicalize tool order by name so clients that build `tools` from
+        // unordered maps/sets do not invalidate the KV prefix cache across turns.
+        definitions.sort { $0.name < $1.name }
         switch choice {
         case let mode as String where mode == "none":
             return []

@@ -133,6 +133,9 @@ public final class ModelEngine: CompletionEngine {
                 reuse = disk.match
             }
         } else if let prev = cached {
+            logCacheMiss(prev: prev.tokens, curr: promptIDs, common: ramReuse,
+                         canRewind: runner.canRewind(to: ramReuse),
+                         highWater: runner.kvHighWaterPosition)
             snapshotStore.save(tokens: prev.tokens, path: prev.path, runner: runner,
                                drafter: prev.path == "speculative" ? drafter : nil)
         }
@@ -184,5 +187,17 @@ public final class ModelEngine: CompletionEngine {
         let end = endIdx + 1
         guard end >= snapshotStore.minTokens, end < promptIDs.count else { return nil }
         return end
+    }
+
+    private func logCacheMiss(prev: [Int32], curr: [Int32], common: Int, canRewind: Bool, highWater: Int) {
+        func snippet(_ ids: [Int32]) -> String {
+            let lo = max(0, common - 6)
+            let hi = min(ids.count, common + 14)
+            guard lo < hi else { return "" }
+            return tokenizer.decode(Array(ids[lo..<hi]), skipSpecialTokens: false)
+                .replacingOccurrences(of: "\n", with: "\\n")
+        }
+        let line = "[kv-cache] miss prev=\(prev.count)tok curr=\(curr.count)tok common=\(common)tok highWater=\(highWater) canRewind=\(canRewind) prev=\"\(snippet(prev))\" curr=\"\(snippet(curr))\"\n"
+        FileHandle.standardError.write(Data(line.utf8))
     }
 }

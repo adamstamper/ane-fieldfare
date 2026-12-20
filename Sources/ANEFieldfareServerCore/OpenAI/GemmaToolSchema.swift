@@ -194,10 +194,10 @@ enum GemmaToolSchema {
             }
             out["properties"] = .object(normProps)
             if case .array(let req) = obj["required"] {
-                let strings = req.compactMap { value -> JSONValue? in
-                    guard case .string = value else { return nil }
-                    return value
-                }
+                let strings = Set(req.compactMap { value -> String? in
+                    guard case .string(let s) = value else { return nil }
+                    return s
+                }).sorted().map(JSONValue.string)
                 if !strings.isEmpty {
                     out["required"] = .array(strings)
                 }
