@@ -17,13 +17,17 @@ public struct OpenAIService: Sendable {
         public var created: Int
         /// Called after each generation with a one-line summary.
         public var log: @Sendable (String) -> Void
+        /// Optional logger that appends every incoming rendered prompt to a file.
+        public var promptLogger: PromptLogger?
 
         public init(modelID: String, apiKey: String?, defaults: SamplingDefaults,
+                    promptLogger: PromptLogger? = nil,
                     log: @escaping @Sendable (String) -> Void = { _ in }) {
             self.modelID = modelID
             self.apiKey = apiKey
             self.defaults = defaults
             self.created = Int(Date().timeIntervalSince1970)
+            self.promptLogger = promptLogger
             self.log = log
         }
     }
@@ -194,6 +198,16 @@ public struct OpenAIService: Sendable {
                 object: chat ? (parsed.stream ? "chat.completion.chunk" : "chat.completion") : "text_completion",
                 created: Int(Date().timeIntervalSince1970),
                 model: configuration.modelID)
+            if let promptLogger = configuration.promptLogger {
+                promptLogger.record(
+                    id: envelope.id,
+                    route: request.path,
+                    promptTokens: prompt.tokenIDs.count,
+                    source: parsed.prompt,
+                    parameters: parsed.parameters,
+                    stream: parsed.stream,
+                    renderedPrompt: backend.decodeForLogging(prompt.tokenIDs))
+            }
             let generation = Generation(request: request, cors: cors, chat: chat, parsed: parsed, prompt: prompt,
                                         envelope: envelope, backend: backend, connection: connection,
                                         log: configuration.log)

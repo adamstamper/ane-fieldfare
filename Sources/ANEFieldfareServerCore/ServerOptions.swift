@@ -15,12 +15,14 @@ public struct ServerOptions: Sendable, Equatable {
     public var backend: RuntimeBackend = .hybridANE
     public var faultPolicy: RuntimeFaultPolicy = RuntimeConfiguration().faultPolicy
     public var earlyExpertRead: RuntimeEarlyExpertRead = RuntimeConfiguration().earlyExpertRead
+    public var promptLogPath: String?
 
     public init(model: String) {
         self.model = model
     }
 
     public static let apiKeyEnvironmentVariable = "ANE_FIELDFARE_API_KEY"
+    public static let promptLogEnvironmentVariable = "ANE_FIELDFARE_LOG_PROMPTS"
 
     public static let usage = """
     ANEFieldfareServer — OpenAI-compatible HTTP API for Gemma 4 26B-A4B
@@ -57,6 +59,9 @@ public struct ServerOptions: Sendable, Equatable {
                                  On an ANE guest fault (default fail-closed).
       --early-expert-read <off|router|fitted>
                                  Decode early expert read (default fitted).
+      --log-prompts <file>       Append full rendered prompts and token/tool
+                                 summaries to <file>. Also read from
+                                 \(promptLogEnvironmentVariable).
       --help                     Show this message.
     """
 
@@ -66,6 +71,7 @@ public struct ServerOptions: Sendable, Equatable {
         var model: String?
         var options = ServerOptions(model: "")
         options.apiKey = environment[apiKeyEnvironmentVariable].flatMap { $0.isEmpty ? nil : $0 }
+        options.promptLogPath = environment[promptLogEnvironmentVariable].flatMap { $0.isEmpty ? nil : $0 }
         var cursor = ArgumentCursor(argv)
         while let flag = cursor.nextFlag() {
             switch flag {
@@ -101,6 +107,8 @@ public struct ServerOptions: Sendable, Equatable {
                 options.faultPolicy = try cursor.choice(for: flag, as: RuntimeFaultPolicy.self)
             case "--early-expert-read":
                 options.earlyExpertRead = try cursor.choice(for: flag, as: RuntimeEarlyExpertRead.self)
+            case "--log-prompts":
+                options.promptLogPath = try cursor.value(for: flag, as: String.self) { !$0.isEmpty }
             default:
                 throw ArgsError.unknownFlag(flag)
             }
@@ -150,9 +158,15 @@ public func runServer(options: ServerOptions,
             + "prefill chunks up to \(engine.maxPrefillChunkTokens)\(drafterNote)")
         let backend = SerializedBackend(engine: engine, tokenizer: tokenizer, maxContext: options.maxContext,
                                         maxWaiting: options.maxQueue)
+        let promptLogger: PromptLogger? = options.promptLogPath.map { path in
+            let url = URL(fileURLWithPath: path)
+            log("[server] logging full prompts to \(url.path)")
+            return PromptLogger(fileURL: url, logError: log)
+        }
         let service = OpenAIService(
             configuration: OpenAIService.Configuration(
-                modelID: options.modelID, apiKey: options.apiKey, defaults: options.defaults, log: log),
+                modelID: options.modelID, apiKey: options.apiKey, defaults: options.defaults,
+                promptLogger: promptLogger, log: log),
             backend: backend)
         let server = try HTTPServer(
             configuration: HTTPServer.Configuration(host: options.host, port: options.port),

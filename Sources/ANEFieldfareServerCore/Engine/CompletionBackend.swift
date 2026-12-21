@@ -160,6 +160,13 @@ public protocol CompletionBackend: Sendable {
     func complete(_ prompt: PreparedPrompt, parameters: CompletionParameters,
                   onStart: @Sendable () -> Void,
                   onEvent: @Sendable (StructuredAssistantEvent) -> Void) async throws -> CompletionOutcome
+    /// Decodes a prepared prompt's token IDs with special tokens visible for
+    /// optional prompt logging.
+    func decodeForLogging(_ tokenIDs: [Int32]) -> String
+}
+
+public extension CompletionBackend {
+    func decodeForLogging(_ tokenIDs: [Int32]) -> String { "" }
 }
 
 /// One loaded model: owns the GPU state of one generation at a time.
@@ -256,6 +263,10 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
                                + "context of \(maxContext) tokens")
         }
         return PreparedPrompt(tokenIDs: ids)
+    }
+
+    public func decodeForLogging(_ tokenIDs: [Int32]) -> String {
+        tokenizer.decode(tokenIDs, skipSpecialTokens: false)
     }
 
     public func complete(_ prompt: PreparedPrompt, parameters: CompletionParameters,
