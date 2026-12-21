@@ -35,6 +35,10 @@ public final class KVCacheManager {
                 maxPrefillChunkTokens: Int) throws {
         precondition(maxContext > 0, "maxContext must be positive")
         precondition(maxPrefillChunkTokens > 0, "maxPrefillChunkTokens must be positive")
+        guard maxContext <= config.maxPositionEmbeddings else {
+            throw ModelError.contextExceedsModel(requested: maxContext,
+                                                 maximum: config.maxPositionEmbeddings)
+        }
         self.maxContext = maxContext
         self.numLayers = config.numLayers
         self.slidingWindowTokens = config.slidingWindow
@@ -56,7 +60,7 @@ public final class KVCacheManager {
             let length = capacity * stride
             guard let kBuf = device.makeBuffer(length: length, options: .storageModeShared),
                   let vBuf = device.makeBuffer(length: length, options: .storageModeShared) else {
-                throw MetalError.allocationFailed("KV cache")
+                throw ModelError.kvAllocationFailed(layer: layer, bytes: length)
             }
             kBuf.label = "kv.K.layer\(layer)"
             vBuf.label = "kv.V.layer\(layer)"

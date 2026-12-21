@@ -106,4 +106,50 @@ import ANEFieldfareValidationSupport
         try Self.runAndCompare(headDim: 512, numQHeads: 16, numKVHeads: 2,
                                seqLen: 128, window: nil, seed: 0x175)
     }
+
+    @Test(arguments: [1, 15, 16, 64, 257])
+    func attentionFull_groupedVectorMatchesLegacyAndReference(seqLen: Int) throws {
+        let headDim = 512
+        let numQHeads = 16
+        let numKVHeads = 2
+        var rng = SeedTree(0x182).key("gv-T\(seqLen)")
+        let qCount = numQHeads * headDim
+        let kvCount = seqLen * numKVHeads * headDim
+        let q = (0..<qCount).map { _ in Float16(rng.uniform(-0.5, 0.5)) }
+        let k = (0..<kvCount).map { _ in Float16(rng.uniform(-0.5, 0.5)) }
+        let v = (0..<kvCount).map { _ in Float16(rng.uniform(-0.5, 0.5)) }
+
+        let ctx = try MetalContext()
+        let kernel = try Attention(context: ctx)
+        let qBuf = try #require(Fp16Buffer.make(ctx.device, halves: q))
+        let kBuf = try #require(Fp16Buffer.make(ctx.device, halves: k))
+        let vBuf = try #require(Fp16Buffer.make(ctx.device, halves: v))
+        let groupedOut = try #require(Fp16Buffer.make(ctx.device, count: qCount))
+        let legacyOut = try #require(Fp16Buffer.make(ctx.device, count: qCount))
+
+        let cb = try #require(ctx.queue.makeCommandBuffer())
+        try kernel.encodeFull(commandBuffer: cb,
+                              q: qBuf, k: kBuf, v: vBuf, out: groupedOut,
+                              headDim: UInt32(headDim), numQHeads: UInt32(numQHeads),
+                              numKVHeads: UInt32(numKVHeads), seqLen: UInt32(seqLen),
+                              scale: 1.0, useGroupedVector: true)
+        try kernel.encodeFull(commandBuffer: cb,
+                              q: qBuf, k: kBuf, v: vBuf, out: legacyOut,
+                              headDim: UInt32(headDim), numQHeads: UInt32(numQHeads),
+                              numKVHeads: UInt32(numKVHeads), seqLen: UInt32(seqLen),
+                              scale: 1.0, useGroupedVector: false)
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let grouped = Fp16Buffer.read(groupedOut, count: qCount)
+        let legacy = Fp16Buffer.read(legacyOut, count: qCount)
+        let ref = AttentionRef.apply(q: q.map { Float($0) },
+                                     k: k.map { Float($0) },
+                                     v: v.map { Float($0) },
+                                     headDim: headDim, numQHeads: numQHeads,
+                                     numKVHeads: numKVHeads, seqLen: seqLen,
+                                     window: nil, scale: 1.0)
+        #expect(RelError.compute(actual: grouped, reference: legacy) < Tolerance.fp16ChainedReduction)
+        #expect(RelError.compute(actual: grouped, reference: ref) < Tolerance.fp16ChainedReduction)
+    }
 }

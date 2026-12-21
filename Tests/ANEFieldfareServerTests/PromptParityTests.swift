@@ -97,4 +97,20 @@ private final class IdleEngine: CompletionEngine {
         #expect(Array(turn2.prefix(turn1.count)) == turn1)
         #expect(Array(turn2[turn1.count..<(turn1.count + replyIDs.count)]) == replyIDs)
     }
+
+    @Test func applyChatTemplateAllowsMultipleLeadingSystemMessages() async throws {
+        let tokenizer = try await GFTokenizer.load()
+        let rendered = try tokenizer.applyChatTemplate([
+            .init(role: .system, content: "First system"),
+            .init(role: .system, content: "Second system"),
+            .init(role: .user, content: "Hello"),
+        ])
+        #expect(rendered.contains("<|turn>system\nFirst system<turn|>\n<|turn>system\nSecond system<turn|>\n"))
+        #expect(throws: GFTokenizerError.self) {
+            _ = try tokenizer.applyChatTemplate([
+                .init(role: .user, content: "Hello"),
+                .init(role: .system, content: "Too late"),
+            ])
+        }
+    }
 }
