@@ -246,4 +246,16 @@ import ANEFieldfareHotpath
         #expect(await server.waitUntil { $0.cancelled == 1 }, "the generation was not cancelled: \(server.probe.counts)")
         #expect(server.probe.counts.started == 1, "the request that left the line never started")
     }
+
+    @Test func streamingEmitsKeepAliveCommentsDuringSlowGeneration() async throws {
+        let server = try await ScriptedServer.start(
+            delay: .milliseconds(30),
+            streamKeepAliveInterval: .milliseconds(25))
+        defer { server.server.stop() }
+        let (status, _, body) = try await post(
+            server, "/v1/chat/completions", chatBody(#","stream":true,"max_tokens":4"#))
+        #expect(status == 200)
+        #expect(body.contains(": keep-alive\n\n"))
+        #expect(body.contains("data: [DONE]\n\n"))
+    }
 }

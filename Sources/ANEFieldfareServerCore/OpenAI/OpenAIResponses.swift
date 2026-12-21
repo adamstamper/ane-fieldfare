@@ -237,4 +237,11 @@ public enum ServerSentEvents {
     }
 
     public static let done = Data("data: [DONE]\n\n".utf8)
+
+    /// An SSE comment line (`: <text>\n\n`), ignored by event parsers and used
+    /// as a keep-alive heartbeat during long prefills so clients do not hit
+    /// idle socket timeouts before the first token arrives.
+    public static func comment(_ text: String) -> Data {
+        Data(": \(text)\n\n".utf8)
+    }
 }

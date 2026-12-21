@@ -99,7 +99,8 @@ struct ScriptedServer {
     static let replyText = "Hello world, this is a scripted reply."
 
     static func start(repeats: Bool = false, delay: Duration = .zero, maxWaiting: Int = 4,
-                      apiKey: String? = nil, maxContext: Int = 4096) async throws -> ScriptedServer {
+                      apiKey: String? = nil, maxContext: Int = 4096,
+                      streamKeepAliveInterval: Duration = .seconds(15)) async throws -> ScriptedServer {
         let tokenizer = try await GFTokenizer.load()
         let probe = EngineProbe()
         let engine = try ScriptedEngine(tokenizer: tokenizer, reply: tokenizer.encode(replyText, addBOS: false),
@@ -109,7 +110,8 @@ struct ScriptedServer {
         let service = OpenAIService(
             configuration: OpenAIService.Configuration(
                 modelID: "test-model", apiKey: apiKey,
-                defaults: SamplingDefaults(temperature: 0, topK: 64, topP: 0.95)),
+                defaults: SamplingDefaults(temperature: 0, topK: 64, topP: 0.95),
+                streamKeepAliveInterval: streamKeepAliveInterval),
             backend: backend)
         let server = try HTTPServer(configuration: .init(host: "127.0.0.1", port: 0, idleTimeout: .seconds(5)),
                                     handler: service.handler)

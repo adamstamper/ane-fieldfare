@@ -19,15 +19,20 @@ public struct OpenAIService: Sendable {
         public var log: @Sendable (String) -> Void
         /// Optional logger that appends every incoming rendered prompt to a file.
         public var promptLogger: PromptLogger?
+        /// How often streaming responses emit an SSE `: keep-alive` comment while
+        /// waiting for tokens (e.g. during long prefills). `.zero` disables heartbeats.
+        public var streamKeepAliveInterval: Duration
 
         public init(modelID: String, apiKey: String?, defaults: SamplingDefaults,
                     promptLogger: PromptLogger? = nil,
+                    streamKeepAliveInterval: Duration = .seconds(15),
                     log: @escaping @Sendable (String) -> Void = { _ in }) {
             self.modelID = modelID
             self.apiKey = apiKey
             self.defaults = defaults
             self.created = Int(Date().timeIntervalSince1970)
             self.promptLogger = promptLogger
+            self.streamKeepAliveInterval = streamKeepAliveInterval
             self.log = log
         }
     }
@@ -210,6 +215,7 @@ public struct OpenAIService: Sendable {
             }
             let generation = Generation(request: request, cors: cors, chat: chat, parsed: parsed, prompt: prompt,
                                         envelope: envelope, backend: backend, connection: connection,
+                                        keepAliveInterval: configuration.streamKeepAliveInterval,
                                         log: configuration.log)
             return await generation.run()
         case .notFound:
@@ -250,6 +256,7 @@ public struct OpenAIService: Sendable {
 /// What the generating task reports to the task writing the response.
 enum GenerationEvent: Sendable {
     case started
+    case keepAlive
     case text(String)
     case toolCall(id: String, name: String, arguments: String)
     case finished(CompletionOutcome)
@@ -273,6 +280,7 @@ struct Generation: Sendable {
     let envelope: CompletionEnvelope
     let backend: any CompletionBackend
     let connection: HTTPConnection
+    let keepAliveInterval: Duration
     let log: @Sendable (String) -> Void
 
     func run() async -> HTTPDisposition {
@@ -281,8 +289,10 @@ struct Generation: Sendable {
         let prompt = prompt
         let parameters = parsed.parameters
         let connection = connection
+        let keepAliveInterval = keepAliveInterval
         let log = log
         let requestID = envelope.id
+        let startedAt = ContinuousClock.now
         return await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 do {
@@ -312,8 +322,22 @@ struct Generation: Sendable {
                 // Ends the event stream; the writer sees no outcome and stops.
                 sink.finish()
             }
+            if parsed.stream, keepAliveInterval > .zero {
+                group.addTask {
+                    while !Task.isCancelled {
+                        do {
+                            try await Task.sleep(for: keepAliveInterval)
+                        } catch {
+                            return
+                        }
+                        sink.yield(.keepAlive)
+                    }
+                }
+            }
             defer { group.cancelAll() }
-            return parsed.stream ? await stream(events) : await respond(events)
+            return parsed.stream
+                ? await stream(events, startedAt: startedAt)
+                : await respond(events, startedAt: startedAt)
         }
     }
 
@@ -339,13 +363,21 @@ struct Generation: Sendable {
             + "tok/s=\(String(format: "%.3f", outcome.tokensPerSecond))")
     }
 
+    private func logDisconnect(since startedAt: ContinuousClock.Instant) {
+        let elapsed = startedAt.duration(to: .now).components
+        let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+        log(unsafe "[\(envelope.id)] client disconnected after \(String(format: "%.1f", seconds))s "
+            + "(prompt=\(prompt.tokenIDs.count)tok); generation cancelled")
+    }
+
     /// Non-streaming: collect the text, answer once.
-    private func respond(_ events: AsyncStream<GenerationEvent>) async -> HTTPDisposition {
+    private func respond(_ events: AsyncStream<GenerationEvent>,
+                         startedAt: ContinuousClock.Instant) async -> HTTPDisposition {
         var text = ""
         var calls: [ToolCallJSONOut] = []
         for await event in events {
             switch event {
-            case .started:
+            case .started, .keepAlive:
                 break
             case .text(let delta):
                 text += delta
@@ -373,12 +405,13 @@ struct Generation: Sendable {
             }
         }
         // The client left before an outcome.
-        log("[\(envelope.id)] client disconnected; generation cancelled")
+        logDisconnect(since: startedAt)
         return .close
     }
 
     /// Streaming: SSE chunks as the text arrives.
-    private func stream(_ events: AsyncStream<GenerationEvent>) async -> HTTPDisposition {
+    private func stream(_ events: AsyncStream<GenerationEvent>,
+                        startedAt: ContinuousClock.Instant) async -> HTTPDisposition {
         // HTTP/1.0 has no chunked coding; the stream ends with the connection.
         let chunked = request.version == .http11
         let persistent = chunked && keepAlive
@@ -407,6 +440,9 @@ struct Generation: Sendable {
             switch event {
             case .started:
                 guard await start() else { return .close }
+            case .keepAlive:
+                guard started else { break }
+                guard await send(frame(ServerSentEvents.comment("keep-alive"))) else { return .close }
             case .toolCall(let id, let name, let arguments):
                 if !started, !(await start()) { return .close }
                 let call = ToolCallJSONOut(index: callIndex, id: id, name: name, arguments: arguments)
@@ -448,7 +484,7 @@ struct Generation: Sendable {
                 return .close
             }
         }
-        log("[\(envelope.id)] client disconnected; generation cancelled")
+        logDisconnect(since: startedAt)
         return .close
     }
 
