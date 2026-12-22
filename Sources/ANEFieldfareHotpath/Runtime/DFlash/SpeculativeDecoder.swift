@@ -50,7 +50,11 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
     /// they are added before the ring could wrap onto them.
     private var backlogLimit: Int { drafter.featureTap.capacity - RealForwardRunner.maxVerifyTokens }
 
-    public init(runner: RealForwardRunner, drafter: DFlashDrafter, maxBlock: Int? = nil) throws {
+    /// `startingPolicy`, from an earlier decoder's `policy.forNextGeneration()`,
+    /// replaces the built-in cost estimates; it is ignored if its block limit
+    /// differs.
+    public init(runner: RealForwardRunner, drafter: DFlashDrafter, maxBlock: Int? = nil,
+                startingPolicy: SpeculationPolicy? = nil) throws {
         guard runner.usesFusedGreedyHead else {
             throw DFlashError.invalidState("speculative decoding needs the fused greedy head")
         }
@@ -62,9 +66,9 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
         self.runner = runner
         self.drafter = drafter
         self.verified = verified
-        policy = SpeculationPolicy(maxBlock: min(maxBlock ?? drafter.config.blockSize,
-                                                 drafter.config.blockSize,
-                                                 RealForwardRunner.maxVerifyTokens))
+        let limit = min(maxBlock ?? drafter.config.blockSize, drafter.config.blockSize,
+                        RealForwardRunner.maxVerifyTokens)
+        policy = startingPolicy.flatMap { $0.maxBlock == limit ? $0 : nil } ?? SpeculationPolicy(maxBlock: limit)
         runner.draftFeatureTap = drafter.featureTap
     }
 

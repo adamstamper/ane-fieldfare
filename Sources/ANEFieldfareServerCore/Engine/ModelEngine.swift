@@ -45,6 +45,8 @@ public final class ModelEngine: CompletionEngine {
     /// time, so this is never read and written concurrently.
     private var cached: (tokens: [Int32], path: String)?
     private let snapshotStore = KVSnapshotStore()
+    /// The last speculative request's step costs, the next one's estimates.
+    private var speculationPolicy: SpeculationPolicy?
 
     public var hasDrafter: Bool { drafter != nil }
 
@@ -81,13 +83,14 @@ public final class ModelEngine: CompletionEngine {
         let prefill = PrefillRuntimeConfig.production(
             chunkTokens: PrefillRuntimeConfig.autoChunkTokens(promptTokens: promptIDs.count,
                                                               cap: maxPrefillChunkTokens))
-        // A decoder per request: its policy starts fresh, as a CLI run's does,
-        // and releasing it detaches the drafter's feature tap, which requests
+        // A decoder per request: its policy starts from the last one's
+        // measured step costs but learns this text's acceptance afresh, and
+        // releasing it detaches the drafter's feature tap, which requests
         // without it must not pay for. Greedy and sampled requests both use
         // it; a repetition penalty needs host logits and cannot.
         let speculative: SpeculativeDecoder?
         if config.repetitionPenalty == 1, let drafter {
-            speculative = try SpeculativeDecoder(runner: runner, drafter: drafter)
+            speculative = try SpeculativeDecoder(runner: runner, drafter: drafter, startingPolicy: speculationPolicy)
         } else {
             speculative = nil
         }
@@ -168,6 +171,7 @@ public final class ModelEngine: CompletionEngine {
             reusingPrefix: reuse,
             prefixCheckpoint: prefixCheckpoint,
             onProgress: onProgress)
+        if let speculative { speculationPolicy = speculative.policy.forNextGeneration() }
         if result.kvBackedTokenIDs.count == result.kvPosition {
             if let speculative {
                 try? speculative.settleForSnapshot(at: result.kvPosition)

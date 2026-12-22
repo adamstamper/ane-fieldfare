@@ -56,6 +56,18 @@ public struct SpeculationPolicy: Sendable {
         calibrationSeen = Array(repeating: 2, count: 10)
     }
 
+    /// A policy for the next generation on the same machine: it keeps this
+    /// one's measured step costs, which the hardware sets, and drops what
+    /// depends on the text, the acceptance rate and calibration.
+    public func forNextGeneration() -> SpeculationPolicy {
+        var next = SpeculationPolicy(maxBlock: maxBlock)
+        next.decodeSeconds = decodeSeconds
+        next.draftSeconds = draftSeconds
+        next.verifySeconds = verifySeconds
+        next.throughput = 1 / decodeSeconds
+        return next
+    }
+
     private static func priorDraft(_ length: Int) -> Double { 0.0042 + 0.00015 * Double(length) }
     private static func priorVerify(_ length: Int) -> Double { 0.019 + 0.0036 * Double(length) }
 

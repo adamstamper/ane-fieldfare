@@ -39,4 +39,16 @@ import Testing
         #expect(policy.verifyLength(confidences: [0.99, 0.99, 0.02, 0.99, 0.99]) == 3)
         #expect(policy.verifyLength(confidences: Array(repeating: 0.05, count: 7)) == 1)
     }
+
+    @Test func theNextGenerationKeepsCostsAndForgetsTheText() {
+        let fresh = SpeculationPolicy(maxBlock: 16)
+        var used = fresh
+        Self.train(&used, rows: 8, accepted: 0, seconds: 0.2, confidence: 0.95, steps: 50)
+        for _ in 0..<50 { used.recordPlain(seconds: 0.05) }
+        let next = used.forNextGeneration()
+        #expect(next.decodeSeconds == used.decodeSeconds)
+        #expect(next.verifySeconds == used.verifySeconds && next.draftSeconds == used.draftSeconds)
+        #expect(next.acceptanceRate == fresh.acceptanceRate && used.acceptanceRate < fresh.acceptanceRate)
+        #expect(next.calibrated(0.95) == fresh.calibrated(0.95))
+    }
 }
