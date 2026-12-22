@@ -471,6 +471,39 @@ The same method on carrying the scheduler's measured step costs from one request
 to the next (carried / not): 1.05 (± 0.05) on the long prompt, 8 pairs, and
 1.11 (± 0.05) on short ones, 16 pairs.
 
+### Full-attention prefill
+
+On an M4, `matmul2d` has no tensor units behind it and ran the full layers'
+prefill at 0.6 to 0.9 trillion multiply-adds a second; the shader cores reach
+1.74 on 8x8 matrix products held in registers. The full layers now use a
+SIMD-group matrix kernel on Apple9 GPUs (M3, M4; only the M4 is measured) for
+more than 8 rows. Each SIMD group owns eight rows and a quarter of the head's
+512 dims, so Q and the running value sum stay in registers. M5 keeps
+`matmul2d`.
+
+GPU milliseconds a layer, median of 5, the kernels interleaved, on random
+inputs:
+
+| Rows, keys | Before | After | Ratio (median of pairs) |
+| --- | ---: | ---: | ---: |
+| 512 rows, 4,096 | 28.8 | 23.2 | 1.24 |
+| 4,096 rows, 4,096 | 125 | 99 | 1.27 |
+| 4,096 rows, 12,288 | 889 | 565 | 1.57 |
+| 4,096 rows, 19,000 | 1,274 | 862 | 1.52 |
+| 2,048 rows, 32,000 | 1,307 | 825 | 1.56 |
+| 1,024 rows, 64,000 | 1,487 | 1,054 | 1.39 |
+
+Against a double-precision reference both kernels have the same error (relative
+RMS 1.6e-4 to 2.9e-4, flat to sharply peaked weights). Tiles of four queries
+read less memory but were slower or level in repeated runs; so were 64-key
+blocks and slices of half or an eighth of the dims.
+
+Cold prefill, old and new servers side by side and alternating, drafter off, on
+a hot fanless Mac: 17,815 tokens took 107.8 s before and 95.1 s after on
+average, 1.13 (± 0.07) times as fast over 4 pairs. At 4,278 tokens 2 pairs were
+too noisy to tell. Four of the six greedy 40-token replies were identical; two
+parted ways at a word.
+
 ## End-to-end results
 
 ### Before the rewrite
