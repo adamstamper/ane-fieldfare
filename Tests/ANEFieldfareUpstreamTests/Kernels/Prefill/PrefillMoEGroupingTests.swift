@@ -2,6 +2,36 @@ import Testing
 @testable import ANEFieldfareHotpath
 
 @Suite struct PrefillMoEGroupingTests {
+    /// Bucketing gives the order a full comparison sort would: sort key,
+    /// expert, token, rank.
+    @Test(arguments: [false, true]) func bucketingMatchesAComparisonSort(shuffled: Bool) throws {
+        var random = SystemRandomNumberGenerator()
+        var pairs: [PrefillTokenExpertPair] = []
+        for token in 0..<UInt32(500) {
+            for (rank, expert) in (0..<UInt32(128)).shuffled(using: &random).prefix(8).enumerated() {
+                pairs.append(Self.pair(token: token, expert: expert, rank: UInt32(rank), weightBits: UInt32(rank + 1)))
+            }
+        }
+        if shuffled { pairs.shuffle(using: &random) }
+        // Resident experts share key 0, as the runner's do.
+        let keys = (0..<128).map { UInt64($0 % 3 == 0 ? 1000 - $0 : 0) }
+        for sortKeys in [nil, keys] {
+            let expected = pairs.sorted {
+                let a = sortKeys?[Int($0.expert)] ?? 0, b = sortKeys?[Int($1.expert)] ?? 0
+                return (a, $0.expert, $0.token, $0.rank) < (b, $1.expert, $1.token, $1.rank)
+            }
+            let grouped = try PrefillMoEGrouping.groupTokenExpertPairs(
+                pairs, queryCount: 500, topK: 8, numExperts: 128, tileExpertCount: 16, expertSortKeys: sortKeys)
+            #expect(grouped.sortedPairs == expected)
+            for group in grouped.groups {
+                let range = Int(group.pairStart)..<Int(group.pairStart + group.pairCount)
+                #expect(grouped.sortedPairs[range].allSatisfy { $0.expert == group.expert })
+            }
+            #expect(grouped.groups.reduce(0) { $0 + Int($1.pairCount) } == pairs.count)
+        }
+        #expect(try PrefillMoEGrouping.distinctExperts(pairs, numExperts: 128) == Set(pairs.map { Int($0.expert) }).sorted())
+    }
+
     @Test func groupingSortsPairsAndBuildsOffsetsCountsAndTiles() throws {
         let pairs = [
             Self.pair(token: 0, expert: 3, rank: 0, weightBits: 10),

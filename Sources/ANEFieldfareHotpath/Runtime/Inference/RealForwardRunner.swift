@@ -1211,7 +1211,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     private func planRoutedTiles(layer L: Int, pairs: [PrefillTokenExpertPair], rows t: Int,
                                  knownResident: Set<Int> = [],
                                  probes: Int = MappedExpertLayer.residencyProbes) throws -> RoutedTilePlan {
-        let unionExperts = Array(Set(pairs.map { Int($0.expert) })).sorted()
+        let unionExperts = try PrefillMoEGrouping.distinctExperts(pairs, numExperts: cfg.numExperts)
         let absent = Set(try model.nonResidentRoutedExperts(
             layer: L, experts: unionExperts.filter { !knownResident.contains($0) }, probes: probes))
         prefillTileHits &+= UInt64(unionExperts.count - absent.count)
@@ -1545,10 +1545,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             let pairs = PrefillRouter.makeTokenExpertPairs(indices: routeIDs, weights: routeWeights,
                                                            queryCount: t, topK: cfg.topKExperts)
                 .filter { $0.weight != 0 }
-            prefillUnionExpertsAfterCap &+= UInt64(Set(pairs.map(\.expert)).count)
             let plan = try planRoutedTiles(layer: L, pairs: pairs, rows: t)
             let routedWallStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             var routedOnHost = true
+            prefillUnionExpertsAfterCap &+= UInt64(plan.routes.groups.count)
             if let guest = supervisor.routedPrefill(layer: L) {
                 let completed = try await supervisor.supervise(layer: L) {
                     try await guest.runLayer(model: model, layer: L, hidden: scratch.routedX,

@@ -46,6 +46,25 @@ enum PrefillMoEGroupingError: Error, Equatable, CustomStringConvertible {
 }
 
 enum PrefillMoEGrouping {
+    /// Pairs per expert. The experts come from the GPU router, so an ID out
+    /// of range throws; everything else was built on the host from them.
+    private static func countByExpert(_ pairs: [PrefillTokenExpertPair], numExperts: Int) throws -> [Int] {
+        var counts = [Int](repeating: 0, count: numExperts)
+        for pair in pairs {
+            guard pair.expert < UInt32(numExperts) else {
+                throw PrefillMoEGroupingError.expertOutOfRange(pair.expert)
+            }
+            counts[Int(pair.expert)] += 1
+        }
+        return counts
+    }
+
+    /// The experts `pairs` route to, ascending.
+    static func distinctExperts(_ pairs: [PrefillTokenExpertPair], numExperts: Int) throws -> [Int] {
+        let counts = try countByExpert(pairs, numExperts: numExperts)
+        return counts.indices.filter { counts[$0] > 0 }
+    }
+
     static func groupTokenExpertPairs(
         _ pairs: [PrefillTokenExpertPair],
         queryCount: Int,
@@ -57,36 +76,35 @@ enum PrefillMoEGrouping {
         precondition(queryCount >= 0 && topK > 0 && numExperts > 0 && (1...16).contains(tileExpertCount))
         precondition(pairs.count <= queryCount * topK)
         precondition(expertSortKeys.map { $0.count == numExperts } ?? true)
-        // The experts come from the GPU router; everything else was built on
-        // the host from them.
-        if let bad = pairs.first(where: { $0.expert >= UInt32(numExperts) }) {
-            throw PrefillMoEGroupingError.expertOutOfRange(bad.expert)
+        // The router emits pairs in (token, rank) order, so bucketing them by
+        // expert is the whole sort: a 4,096-token chunk has 32,768 pairs, and
+        // comparing them took milliseconds a layer.
+        func precedes(_ a: PrefillTokenExpertPair, _ b: PrefillTokenExpertPair) -> Bool {
+            (a.token, a.rank) < (b.token, b.rank)
         }
-
-        let sortedPairs = pairs.sorted {
-            if let expertSortKeys {
-                let lhsKey = expertSortKeys[Int($0.expert)]
-                let rhsKey = expertSortKeys[Int($1.expert)]
-                if lhsKey != rhsKey { return lhsKey < rhsKey }
-            }
-            if $0.expert != $1.expert { return $0.expert < $1.expert }
-            if $0.token != $1.token { return $0.token < $1.token }
-            return $0.rank < $1.rank
+        let ordered = zip(pairs, pairs.dropFirst()).contains { precedes($1, $0) } ? pairs.sorted(by: precedes) : pairs
+        var counts = try countByExpert(ordered, numExperts: numExperts)
+        let experts = counts.indices.filter { counts[$0] > 0 }.sorted {
+            guard let keys = expertSortKeys, keys[$0] != keys[$1] else { return $0 < $1 }
+            return keys[$0] < keys[$1]
         }
 
         var groups: [PrefillMoEGroup] = []
-        groups.reserveCapacity(min(numExperts, sortedPairs.count))
-
-        var i = 0
-        while i < sortedPairs.count {
-            let expert = sortedPairs[i].expert
-            let start = i
-            while i < sortedPairs.count, sortedPairs[i].expert == expert {
-                i += 1
-            }
-            groups.append(PrefillMoEGroup(expert: expert,
+        groups.reserveCapacity(experts.count)
+        var start = 0
+        for expert in experts {
+            groups.append(PrefillMoEGroup(expert: UInt32(expert),
                                           pairStart: UInt32(start),
-                                          pairCount: UInt32(i - start)))
+                                          pairCount: UInt32(counts[expert])))
+            // From here `counts` holds each expert's next free slot.
+            let count = counts[expert]
+            counts[expert] = start
+            start += count
+        }
+        var sortedPairs = ordered
+        for pair in ordered {
+            sortedPairs[counts[Int(pair.expert)]] = pair
+            counts[Int(pair.expert)] += 1
         }
 
         var tiles: [PrefillMoETile] = []
