@@ -26,6 +26,10 @@ struct PrefillAttentionParams: Sendable, Equatable {
 final class PrefillAttention {
     private let context: MetalContext
     private let psoCausalTiled: any MTLComputePipelineState
+    /// Apple9 (M3, M4) runs the full layers on the SIMD-group matrix kernel:
+    /// it has no tensor units behind matmul2d, as Apple10 does. Earlier GPUs
+    /// are unmeasured and keep the tensor kernel.
+    private let prefersSIMDMatrices: Bool
     /// One softmax state per (query, head, key chunk) between the passes of a
     /// split dispatch: its maximum, its weight sum, its weighted values.
     /// Layers run in order on one queue, so they share it.
@@ -35,6 +39,7 @@ final class PrefillAttention {
 
     init(context: MetalContext) throws {
         self.context = context
+        self.prefersSIMDMatrices = context.device.supportsFamily(.apple9) && !context.device.supportsFamily(.apple10)
         self.psoCausalTiled = try context.pipeline("attention_prefill_causal_tiled")
         let states = Self.maxSplitStates * 16 * MemoryLayout<Float>.stride
         chunkMax = try context.device.newBuffer(length: states, options: .storageModePrivate)
@@ -43,8 +48,10 @@ final class PrefillAttention {
     }
 
     /// Gemma's shapes without a bidirectional block run the grouped-query
-    /// tensor kernel, other head sizes 256 and 512 the SIMD kernel, and the
-    /// rest the tiled kernel. `keyChunks` overrides `keyChunkCount`, for tests.
+    /// tensor kernel, or on Apple9 its SIMD-group matrix counterpart for the
+    /// full layers; other head sizes 256 and 512 the SIMD kernel, and the
+    /// rest the tiled kernel. `keyChunks` overrides `keyChunkCount` and
+    /// `simdMatrices` the choice between those two, for tests.
     func encodeCausal(commandBuffer: any MTLCommandBuffer,
                       q: any MTLBuffer,
                       k: any MTLBuffer,
@@ -53,8 +60,17 @@ final class PrefillAttention {
                       params: PrefillAttentionParams,
                       kvRingCapacity: UInt32,
                       layerKind: PrefillAttentionLayerKind,
-                      keyChunks: Int? = nil) throws {
+                      keyChunks: Int? = nil,
+                      simdMatrices: Bool? = nil) throws {
         let params = Self.effective(params, layerKind: layerKind)
+        // Up to 8 rows, the tensor kernel splits the keys to fill the GPU.
+        if simdMatrices ?? (prefersSIMDMatrices && params.queryCount > 8),
+           kvRingCapacity == 0, Self.fitsSIMDMatrices(params) {
+            try dispatch(commandBuffer, try context.pipeline("attention_prefill_gqa_simd_d512"),
+                         q: q, k: k, v: v, out: out, params: params, threads: 256, headsPerGroup: 8,
+                         queryGroups: (Int(params.queryCount) + 1) / 2)
+            return
+        }
         if let shape = Self.gqaTensorShape(params) {
             var constants = kvRingCapacity > 0
                 ? [MetalFunctionConstant(index: 76, value: .uint32(kvRingCapacity))] : []
@@ -94,6 +110,14 @@ final class PrefillAttention {
         case (512, 8): return ("attention_prefill_gqa_tensorops_d512_h8", 8, 256)
         default: return nil
         }
+    }
+
+    /// The shape `attention_prefill_gqa_simd_d512` takes: Gemma's full layers,
+    /// whose window, as the runner passes it, spans every key.
+    static func fitsSIMDMatrices(_ p: PrefillAttentionParams) -> Bool {
+        p.headDim == 512 && p.numQHeads == 8 * p.numKVHeads
+            && (p.slidingWindow == 0 || p.slidingWindow >= p.kvValidCount)
+            && p.bidirectionalBlockStart == p.bidirectionalBlockEnd
     }
 
     /// How many chunks to cut the keys into: enough for a small block's

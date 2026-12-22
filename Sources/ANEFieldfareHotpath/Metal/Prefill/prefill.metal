@@ -1016,6 +1016,138 @@ kernel void attention_prefill_causal_tiled(
     }
 }
 
+// Causal attention of the full layers (head size 512, eight query heads a KV
+// head) on the SIMD-group matrix units, for GPUs without tensor units, where
+// matmul2d gets well under half of the shader cores' multiply rate. No
+// sliding window, cache ring or bidirectional block.
+//
+// A threadgroup takes two queries under the eight heads of KV head tg.y, so
+// each key read serves 16 rows. Four queries read less but were no faster,
+// even with 64,000 keys. A SIMD group owns one
+// query's eight rows and a quarter of the head's dims: small enough to keep Q
+// and the running value sum in registers. The four quarters of a row add up
+// their scores in threadgroup memory, then each runs the same online softmax.
+//
+// Lane l holds row fm and columns fn, fn + 1 of an 8x8 (see
+// dequant_int4_gemv_rows_mma). A slice's 128 dims are 16 matrices of 8: dim
+// 16c + t is column c of matrix t, so each lane loads runs of 16.
+kernel void attention_prefill_gqa_simd_d512(
+    device const half* Q [[buffer(0)]],
+    device const half* K [[buffer(1)]],
+    device const half* V [[buffer(2)]],
+    device half* O [[buffer(3)]],
+    constant PrefillAttentionParams& p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint D = 512u, Queries = 2u, slices = 4u;
+    constexpr uint T = D / slices / 8u;      // matrices across a slice
+    constexpr uint B = 4u;                   // matrices across a key block
+    constexpr float none = -1e30f;
+    threadgroup float2 slice_scores[Queries * slices * B * 32u];
+
+    const uint fm = 4u * ((lane >> 4) & 1u) + ((lane >> 1) & 3u);
+    const uint fn = 4u * ((lane >> 3) & 1u) + 2u * (lane & 1u);
+    const uint slice = sg % slices, ql = sg / slices, kvh = tg.y;
+    const uint q0 = tg.x * Queries, query = q0 + ql;
+    const bool live = query < p.queryCount;
+    const uint row_end = live ? p.startPosition + query + 1u : 0u;
+    const uint key_end = p.startPosition + min(q0 + Queries, p.queryCount);
+    const uint last = key_end - 1u, stride = p.kvTokenStrideElements;
+    const uint head = (kvh * 8u + fm) * D + slice * (D / slices) + T * fn;
+
+    simdgroup_half8x8 q[T];
+    simdgroup_float8x8 acc[T];
+    device const half* q_row = Q + min(query, p.queryCount - 1u) * p.qTokenStrideElements + head;
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < T; ++t) {
+        q[t].thread_elements()[0] = q_row[t];
+        q[t].thread_elements()[1] = q_row[T + t];
+        acc[t] = simdgroup_float8x8(0.0f);
+    }
+    float row_max = none, row_sum = 0.0f;
+
+    device const half* k_head = K + kvh * D + slice * (D / slices) + T * fm;
+    device const half* v_head = V + kvh * D + slice * (D / slices) + T * fn;
+    threadgroup float2* row_scores = slice_scores + ql * slices * B * 32u;
+    for (uint key_start = 0u; key_start < key_end; key_start += 8u * B) {
+        // Keys past the end repeat the last one and are masked below.
+        float2 score[B];
+        #pragma clang loop unroll(full)
+        for (uint b = 0; b < B; ++b) {
+            const uint key = key_start + 8u * b + fn;
+            device const half* k0 = k_head + min(key, last) * stride;
+            device const half* k1 = k_head + min(key + 1u, last) * stride;
+            simdgroup_float8x8 s(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < T; ++t) {
+                simdgroup_half8x8 k;
+                k.thread_elements()[0] = k0[t];
+                k.thread_elements()[1] = k1[t];
+                simdgroup_multiply_accumulate(s, q[t], k, s);
+            }
+            row_scores[(slice * B + b) * 32u + lane] = float2(s.thread_elements()[0], s.thread_elements()[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // All four slices add in the same order, so they agree exactly.
+        float m = row_max;
+        #pragma clang loop unroll(full)
+        for (uint b = 0; b < B; ++b) {
+            float2 total = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < slices; ++i) total += row_scores[(i * B + b) * 32u + lane];
+            const uint key = key_start + 8u * b + fn;
+            score[b] = select(float2(none), total * p.scale, uint2(key, key + 1u) < row_end);
+            m = max(m, max(score[b].x, score[b].y));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // A row's four lanes differ in bits 0 and 3.
+        m = max(m, simd_shuffle_xor(m, 1u));
+        m = max(m, simd_shuffle_xor(m, 8u));
+        const float old_scale = fast::exp(row_max - m);
+        float sum = 0.0f;
+        simdgroup_half8x8 w[B];
+        #pragma clang loop unroll(full)
+        for (uint b = 0; b < B; ++b) {
+            const float2 weight = select(float2(0.0f), fast::exp(score[b] - m), score[b] > none);
+            sum += weight.x + weight.y;
+            w[b].thread_elements()[0] = half(weight.x);
+            w[b].thread_elements()[1] = half(weight.y);
+        }
+        sum += simd_shuffle_xor(sum, 1u);
+        sum += simd_shuffle_xor(sum, 8u);
+        row_sum = row_sum * old_scale + sum;
+        row_max = m;
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < T; ++t) {
+            acc[t].thread_elements()[0] *= old_scale;
+            acc[t].thread_elements()[1] *= old_scale;
+        }
+        #pragma clang loop unroll(full)
+        for (uint b = 0; b < B; ++b) {
+            device const half* v_row = v_head + min(key_start + 8u * b + fm, last) * stride;
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < T; ++t) {
+                simdgroup_half8x8 v;
+                v.thread_elements()[0] = v_row[t];
+                v.thread_elements()[1] = v_row[T + t];
+                simdgroup_multiply_accumulate(acc[t], w[b], v, acc[t]);
+            }
+        }
+    }
+
+    if (!live) return;
+    device half* o_row = O + query * p.oTokenStrideElements + head;
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < T; ++t) {
+        o_row[t] = half(acc[t].thread_elements()[0] / row_sum);
+        o_row[T + t] = half(acc[t].thread_elements()[1] / row_sum);
+    }
+}
+
 #if defined(__HAVE_TENSOR__)
 
 // Grouped-query attention prefill on the tensor units: a threadgroup takes

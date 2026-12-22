@@ -149,6 +149,38 @@ import ANEFieldfareValidationSupport
         #expect(maxAbs <= 2e-2, "head \(headDim) start \(start) chunk \(chunk) window \(window) ring \(ring) maxAbs=\(maxAbs)")
     }
 
+    /// The full layers' SIMD-group matrix kernel, with padded rows: partly
+    /// filled tiles, partial key blocks, one key.
+    @Test(arguments: [(0, 1), (0, 7), (31, 2), (61, 70), (1_000, 5), (1_300, 9)])
+    func simdMatrixFullAttentionMatchesReference(_ range: (start: Int, chunk: Int)) throws {
+        var fixture = Self.makeFixture(start: range.start, chunk: range.chunk, window: 0,
+                                       seed: 0xB120 + UInt64(range.start), headDim: 512, qHeads: 16, kvHeads: 2)
+        // Flat, then sharply peaked weights.
+        for scale: Float in [1, 12] {
+            fixture.scale = scale
+            let candidate = try Self.runKernel(fixture, simdMatrices: true)
+            let tensor = try Self.runKernel(fixture, simdMatrices: false)
+            let reference = Self.reference(fixture)
+            #expect(try Self.runKernel(fixture, simdMatrices: true) == candidate, "not byte-stable")
+            let error = RelError.maxAbsDiff(candidate, reference)
+            #expect(error <= 5e-3, "\(range) scale \(scale) maxAbs=\(error)")
+            #expect(error <= 2 * RelError.maxAbsDiff(tensor, reference) + 1e-4, "less accurate than the tensor kernel")
+        }
+    }
+
+    @Test func simdMatricesTakeFullLayersOnly() {
+        func params(_ rows: UInt32, _ keys: UInt32, window: UInt32) -> PrefillAttentionParams {
+            PrefillAttentionParams(
+                startPosition: keys - rows, queryCount: rows, headDim: 512, numQHeads: 16, numKVHeads: 2,
+                kvValidCount: keys, slidingWindow: window, kvTokenStrideElements: 1_024, qTokenStrideElements: 8_192,
+                oTokenStrideElements: 8_192, scale: 1, bidirectionalBlockStart: 0, bidirectionalBlockEnd: 0)
+        }
+        // The runner gives full layers a window as long as the cache.
+        #expect(PrefillAttention.fitsSIMDMatrices(params(16, 100, window: 100)))
+        #expect(PrefillAttention.fitsSIMDMatrices(params(16, 100, window: 0)))
+        #expect(!PrefillAttention.fitsSIMDMatrices(params(16, 100, window: 99)))
+    }
+
     private static func makeFixture(start: Int,
                                     chunk: Int,
                                     window: Int,
@@ -197,7 +229,7 @@ import ANEFieldfareValidationSupport
         #expect(rel <= 2e-2, "\(label) rel=\(rel) maxAbs=\(maxAbs)")
     }
 
-    private static func runKernel(_ fixture: Fixture) throws -> [Float] {
+    private static func runKernel(_ fixture: Fixture, simdMatrices: Bool? = nil) throws -> [Float] {
         let ctx = try MetalContext()
         let prefill = try PrefillAttention(context: ctx)
         let outCount = fixture.chunk * fixture.oStride
@@ -233,7 +265,8 @@ import ANEFieldfareValidationSupport
                              out: outBuf,
                              params: params,
                              kvRingCapacity: 0,
-                             layerKind: fixture.window == 0 ? .full : .slidingWindow)
+                             layerKind: fixture.window == 0 ? .full : .slidingWindow,
+                             simdMatrices: simdMatrices)
         cb.commit()
         cb.waitUntilCompleted()
         try checkCommandBufferError(cb)
