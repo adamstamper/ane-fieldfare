@@ -430,6 +430,47 @@ difference being the full 262k-row head (greedy uses the hot-vocabulary head).
 
 Accepted drafts per step were 1.3–2.5 when sampling, against 1.8–3.3 greedy.
 
+## Attention at long context
+
+A full-attention layer of a verify block took the same 4.7 ms at 19,000 keys
+for 2 rows as for 9. The grouped-query kernel puts two rows in a threadgroup,
+so a small block made only a few threadgroups, each walking every key, and
+most GPU cores sat idle. The keys are now cut into chunks (8 up to 2 rows, 4 up
+to 8 rows), each threadgroup takes one chunk, and decode's combine pass merges
+their softmax states. The drafter's attention had the same problem and is now a
+SIMD-group matrix kernel with split keys.
+
+GPU milliseconds a layer, best of 7, MacBook Air M4 (10 GPU cores), macOS 27.3:
+
+| Layer, keys | Rows | Before | After |
+| --- | ---: | ---: | ---: |
+| Verify, full, 19,000 | 2 | 4.83 | 0.96 |
+| | 4 | 4.75 | 1.63 |
+| | 8 | 4.73 | 3.18 |
+| Verify, full, 64,000 | 4 | 15.9 | 5.8 |
+| Verify, sliding, 1,024 | 4 | 0.19 | 0.10 |
+| Drafter, full, 19,000 | 4 | 6.86 | 1.35 |
+| | 8 | 6.93 | 2.73 |
+| Drafter, sliding, 2,000 | 4 | 0.70 | 0.17 |
+| Plain decode, full, 19,000 | 1 | 1.98 | 1.04 |
+| Plain decode, sliding, 1,024 | 1 | 0.33 | 0.11 |
+
+Plain decode uses it from 2,048 keys on full layers and 256 on sliding ones;
+below that the single-token kernels are as fast or faster.
+
+End to end, two servers side by side, alternating 110-token greedy replies so
+that heat affects both alike (new / old, two standard errors):
+
+| Prompt | Decode | Pairs | Speed |
+| --- | --- | ---: | ---: |
+| 18,675 tokens | drafter | 8 | 1.13 (± 0.06) |
+| 7,219 tokens | `--drafter off` | 8 | 1.15 (± 0.02) |
+| ~25 tokens | drafter | 20 | 1.00 (± 0.03) |
+
+The same method on carrying the scheduler's measured step costs from one request
+to the next (carried / not): 1.05 (± 0.05) on the long prompt, 8 pairs, and
+1.11 (± 0.05) on short ones, 16 pairs.
+
 ## End-to-end results
 
 ### Before the rewrite
