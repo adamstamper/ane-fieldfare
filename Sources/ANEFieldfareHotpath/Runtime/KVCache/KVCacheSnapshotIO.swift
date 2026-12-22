@@ -80,4 +80,13 @@ public enum KVSnapshotIO {
         }
         return UInt64(littleEndian: le)
     }
+
+    /// A `UInt64` that must fit a non-negative `Int`, as every count does.
+    public static func readCount(fd: Int32) throws -> Int {
+        let value = try readUInt64(fd: fd)
+        guard let count = Int(exactly: value) else {
+            throw KVSnapshotError.invalidHeader("count \(value) out of range")
+        }
+        return count
+    }
 }

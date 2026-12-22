@@ -19,15 +19,18 @@ public final class ModelEngine: CompletionEngine {
         public var backend: RuntimeBackend
         public var faultPolicy: RuntimeFaultPolicy
         public var earlyExpertRead: RuntimeEarlyExpertRead
+        public var snapshotStorage: KVSnapshotStorage
 
         public init(modelURL: URL, drafterURL: URL?, maxContext: Int, backend: RuntimeBackend,
-                    faultPolicy: RuntimeFaultPolicy, earlyExpertRead: RuntimeEarlyExpertRead) {
+                    faultPolicy: RuntimeFaultPolicy, earlyExpertRead: RuntimeEarlyExpertRead,
+                    snapshotStorage: KVSnapshotStorage) {
             self.modelURL = modelURL
             self.drafterURL = drafterURL
             self.maxContext = maxContext
             self.backend = backend
             self.faultPolicy = faultPolicy
             self.earlyExpertRead = earlyExpertRead
+            self.snapshotStorage = snapshotStorage
         }
     }
 
@@ -44,7 +47,7 @@ public final class ModelEngine: CompletionEngine {
     /// cancelled request, whose cache state is unknown. Requests run one at a
     /// time, so this is never read and written concurrently.
     private var cached: (tokens: [Int32], path: String)?
-    private let snapshotStore = KVSnapshotStore()
+    private let snapshotStore: KVSnapshotStore
     /// The last speculative request's step costs, the next one's estimates.
     private var speculationPolicy: SpeculationPolicy?
 
@@ -71,6 +74,13 @@ public final class ModelEngine: CompletionEngine {
         } else {
             self.drafter = nil
         }
+        self.snapshotStore = KVSnapshotStore(
+            storage: options.snapshotStorage,
+            model: try KVSnapshotStore.identity(manifest: options.modelURL.appendingPathComponent("manifest.json")),
+            drafterID: try options.drafterURL.map {
+                try KVSnapshotStore.identity(manifest: $0.appendingPathComponent("config.json"),
+                                             files: [$0.appendingPathComponent("model.safetensors")])
+            })
         self.tokenizer = tokenizer
         self.maxContext = options.maxContext
         self.maxPrefillChunkTokens = maxChunk
@@ -108,6 +118,7 @@ public final class ModelEngine: CompletionEngine {
         // a speculative request also needs the drafter's context rows, which
         // other paths do not write. When an unrelated request arrives, spill
         // the active KV state to disk so returning chats can restore it.
+        snapshotStore.dropDeletedFiles()
         var ramReuse = 0
         if let cached, cached.path == path {
             // The prompt's last token is always prefilled, for its seed.
@@ -115,7 +126,8 @@ public final class ModelEngine: CompletionEngine {
         }
         let ramValid = ramReuse > 0 && runner.canRewind(to: ramReuse)
         let diskMatch = snapshotStore.bestMatch(for: promptIDs, path: path,
-                                                maxRewindTokens: runner.kvMaxRewindTokens)
+                                                maxRewindTokens: runner.kvMaxRewindTokens,
+                                                maxContext: maxContext)
         var reuse = 0
         let ramBeatsDisk = diskMatch.map { ramReuse >= $0.match } ?? true
         if ramValid && ramBeatsDisk {

@@ -31,6 +31,20 @@ import ANEFieldfareServerCore
         }
     }
 
+    @Test func kvCacheStorage() throws {
+        func storage(_ flags: String...) throws -> KVSnapshotStorage {
+            try ServerOptions.parse(["--model", "m"] + flags, environment: [:]).snapshotStorage
+        }
+        #expect(try storage() == KVSnapshotStorage())
+        #expect(try storage().directory?.path.hasSuffix("/Library/Caches/ane-fieldfare/kv") == true)
+        #expect(try storage("--kv-cache-dir", "off").directory == nil)
+        let custom = try storage("--kv-cache-dir", "/tmp/kv", "--kv-cache-max-gb", "3")
+        #expect(custom.directory?.path == "/tmp/kv" && custom.maxBytes == 3 << 30)
+        #expect(throws: ArgsError.invalidValue(flag: "--kv-cache-max-gb", value: "0")) {
+            _ = try storage("--kv-cache-max-gb", "0")
+        }
+    }
+
     @Test func promptLoggerAppendsFormattedPrompt() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("prompt-logger-\(UUID().uuidString)", isDirectory: true)

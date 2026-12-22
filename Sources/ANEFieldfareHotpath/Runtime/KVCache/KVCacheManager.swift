@@ -28,6 +28,10 @@ public final class KVCacheManager {
 
     public private(set) var position: Int = 0
     public private(set) var highWaterPosition: Int = 0
+    /// The oldest position whose sliding-window rows were ever written here.
+    /// 0 after a normal prefill; a restored snapshot holds only its newest
+    /// rows, and a rewind must not expose the ones before them.
+    public private(set) var slidingRowsStart: Int = 0
 
     public init(device: any MTLDevice,
                 config: ArchConfig,
@@ -135,6 +139,21 @@ public final class KVCacheManager {
         return slack
     }
 
+    /// Whether every row attention reads after `rewind(to: newPosition)` is
+    /// still cached: the ring must not have overwritten the window, and a
+    /// restored snapshot must have included it.
+    public func canRewind(to newPosition: Int) -> Bool {
+        newPosition >= 0 && newPosition <= position
+            && highWaterPosition - newPosition <= maxRewindTokens
+            && newPosition >= Self.minimumPosition(slidingRowsStart: slidingRowsStart, window: slidingWindowTokens)
+    }
+
+    /// The lowest cursor whose next token's window, `[cursor + 1 - window,
+    /// cursor]`, lies within rows cached from `slidingRowsStart` on.
+    private static func minimumPosition(slidingRowsStart: Int, window: Int) -> Int {
+        slidingRowsStart == 0 ? 0 : slidingRowsStart + window - 1
+    }
+
     /// Abandon the newest rows while keeping the remaining KV lineage intact.
     public func rewind(to newPosition: Int) {
         precondition(newPosition >= 0, "rewind target must be non-negative")
@@ -142,6 +161,8 @@ public final class KVCacheManager {
                      "rewind target \(newPosition) is beyond position \(position)")
         precondition(highWaterPosition - newPosition <= maxRewindTokens,
                      "rewind to \(newPosition) exceeds ring slack \(maxRewindTokens)")
+        precondition(canRewind(to: newPosition),
+                     "rewind to \(newPosition) needs sliding-window rows before \(slidingRowsStart)")
         position = newPosition
     }
 
@@ -150,6 +171,7 @@ public final class KVCacheManager {
     public func reset() {
         position = 0
         highWaterPosition = 0
+        slidingRowsStart = 0
         let pageSize = Int(getpagesize())
         for buffer in kBuffers + vBuffers {
             // MTLBuffer allocations are page-aligned; never advise a partial
@@ -161,59 +183,82 @@ public final class KVCacheManager {
         }
     }
 
-    /// Writes the active K/V state (`0..<min(highWaterPosition, capacity)` per
-    /// layer) and cursors to `fd`. Returns the total bytes written.
-    public func writeSnapshot(to fd: Int32) throws -> Int {
-        try KVSnapshotIO.writeUInt64(fd: fd, UInt64(position))
-        try KVSnapshotIO.writeUInt64(fd: fd, UInt64(highWaterPosition))
-        try KVSnapshotIO.writeUInt64(fd: fd, UInt64(numLayers))
+    /// Writes the K/V rows needed to continue from `position`, or from up to
+    /// `rewindSlack` tokens before it, to `fd`: every row of a full layer, and
+    /// the newest `slidingWindow + rewindSlack` rows of a sliding-window
+    /// layer. Rows are written in position order, so a cache with a different
+    /// ring size can read them. Returns the bytes written and the lowest
+    /// position a cache restored from them can rewind to.
+    public func writeSnapshot(to fd: Int32, rewindSlack: Int) throws -> (bytes: Int, minimumPosition: Int) {
+        precondition(rewindSlack >= 0, "rewindSlack must be non-negative")
+        var slidingStart = max(slidingRowsStart, position - slidingWindowTokens - rewindSlack)
+        for layer in 0..<numLayers where isSWA[layer] {
+            // Rows this far back have been overwritten by newer ones.
+            slidingStart = max(slidingStart, highWaterPosition - capacityTokens[layer])
+        }
+        for value in [position, slidingStart, numLayers] {
+            try KVSnapshotIO.writeUInt64(fd: fd, UInt64(value))
+        }
         var total = 3 * MemoryLayout<UInt64>.size
         for layer in 0..<numLayers {
-            let rows = min(highWaterPosition, capacityTokens[layer])
-            let bytes = rows * strides[layer]
-            try KVSnapshotIO.writeUInt64(fd: fd, UInt64(rows))
+            let start = isSWA[layer] ? slidingStart : 0
+            try KVSnapshotIO.writeUInt64(fd: fd, UInt64(position - start))
             try KVSnapshotIO.writeUInt64(fd: fd, UInt64(strides[layer]))
             total += 2 * MemoryLayout<UInt64>.size
-            if bytes > 0 {
-                try unsafe KVSnapshotIO.writeBytes(fd: fd, from: kBuffers[layer].contents(), count: bytes)
-                try unsafe KVSnapshotIO.writeBytes(fd: fd, from: vBuffers[layer].contents(), count: bytes)
-                total += 2 * bytes
+            for buffer in [kBuffers[layer], vBuffers[layer]] {
+                for (offset, bytes) in physicalSpans(layer: layer, start: start, end: position) {
+                    try unsafe KVSnapshotIO.writeBytes(fd: fd, from: buffer.contents() + offset, count: bytes)
+                    total += bytes
+                }
             }
         }
-        return total
+        return (total, Self.minimumPosition(slidingRowsStart: slidingStart, window: slidingWindowTokens))
     }
 
-    /// Restores K/V buffers and cursors from `fd`, validating layer geometry
-    /// against this cache's allocation.
+    /// Restores K/V rows and the cursor from `fd`, validating layer geometry
+    /// against this cache's allocation. After a throw the contents are
+    /// undefined and the caller must `reset()`.
     public func readSnapshot(from fd: Int32) throws {
-        let savedPosition = Int(try KVSnapshotIO.readUInt64(fd: fd))
-        let savedHighWater = Int(try KVSnapshotIO.readUInt64(fd: fd))
-        let savedLayers = Int(try KVSnapshotIO.readUInt64(fd: fd))
-        guard savedLayers == numLayers,
-              savedPosition >= 0,
-              savedHighWater >= savedPosition,
-              savedHighWater <= maxContext else {
+        let savedPosition = try KVSnapshotIO.readCount(fd: fd)
+        let savedStart = try KVSnapshotIO.readCount(fd: fd)
+        let savedLayers = try KVSnapshotIO.readCount(fd: fd)
+        guard savedLayers == numLayers, savedPosition <= maxContext, savedStart <= savedPosition else {
             throw KVSnapshotError.invalidHeader(
-                "target KV header mismatch (pos=\(savedPosition) hw=\(savedHighWater) layers=\(savedLayers))")
+                "target KV header mismatch (pos=\(savedPosition) start=\(savedStart) layers=\(savedLayers))")
         }
-        if highWaterPosition > savedHighWater {
+        if highWaterPosition > savedPosition {
             reset()
         }
         for layer in 0..<numLayers {
-            let rows = Int(try KVSnapshotIO.readUInt64(fd: fd))
-            let stride = Int(try KVSnapshotIO.readUInt64(fd: fd))
-            guard stride == strides[layer], rows >= 0, rows <= capacityTokens[layer] else {
+            let start = isSWA[layer] ? savedStart : 0
+            let rows = try KVSnapshotIO.readCount(fd: fd)
+            let stride = try KVSnapshotIO.readCount(fd: fd)
+            guard stride == strides[layer], rows == savedPosition - start, rows <= capacityTokens[layer] else {
                 throw KVSnapshotError.invalidHeader(
                     "layer \(layer) geometry mismatch (rows=\(rows) stride=\(stride))")
             }
-            let bytes = rows * stride
-            if bytes > 0 {
-                try unsafe KVSnapshotIO.readBytes(fd: fd, into: kBuffers[layer].contents(), count: bytes)
-                try unsafe KVSnapshotIO.readBytes(fd: fd, into: vBuffers[layer].contents(), count: bytes)
+            for buffer in [kBuffers[layer], vBuffers[layer]] {
+                for (offset, bytes) in physicalSpans(layer: layer, start: start, end: savedPosition) {
+                    try unsafe KVSnapshotIO.readBytes(fd: fd, into: buffer.contents() + offset, count: bytes)
+                }
             }
         }
         position = savedPosition
-        highWaterPosition = savedHighWater
+        highWaterPosition = savedPosition
+        slidingRowsStart = savedStart
+    }
+
+    /// Byte ranges holding positions `start..<end` of `layer`, in position
+    /// order: two when the ring wraps between them.
+    private func physicalSpans(layer: Int, start: Int, end: Int) -> [(offset: Int, bytes: Int)] {
+        let rows = end - start
+        guard rows > 0 else { return [] }
+        let stride = strides[layer]
+        let slot = physicalSlot(layer: layer, position: start)
+        let first = min(rows, capacityTokens[layer] - slot)
+        return first == rows
+            ? [(slot * stride, rows * stride)]
+            : [(slot * stride, first * stride), (0, (rows - first) * stride)]
     }
 
     private func validateRange(start: Int, count: Int) {

@@ -45,11 +45,11 @@ This repository is a fork of [zw5/ane-fieldfare](https://github.com/zw5/ane-fiel
 ## Additions in this fork
 
 * **OpenAI-compatible tool calling** on `/v1/chat/completions` (`tools`, `tool_choice`, `tool` messages, streaming and non-streaming `tool_calls`), Gemma 4 tool-call parsing and Jinja templating, and JSON Schema normalization (`anyOf` / `oneOf` flattening, recursive property normalization, null-argument preservation, and deterministic tool/`required` sorting).
-* **Multi-chat KV + DFlash disk snapshots & shared system prefix cache:** interleaved conversations spill and restore their KV + drafter state to disk, and new chats sharing the same static `<|turn>system` + tool declarations prefix restore that prefix snapshot instead of re-prefilling it from scratch. Past tool-chat model turns keep their empty thought block so follow-up turns preserve 100% KV prefix cache hits.
+* **Multi-chat KV + DFlash disk snapshots & shared system prefix cache:** interleaved conversations spill and restore their KV + drafter state to disk, and new chats sharing the same static `<|turn>system` + tool declarations prefix restore that prefix snapshot instead of re-prefilling it from scratch. Snapshots survive server restarts, so the first request after one skips the shared prefix too. Past tool-chat model turns keep their empty thought block so follow-up turns preserve 100% KV prefix cache hits.
 * **Long-prefill SSE keep-alives:** streaming responses emit W3C SSE `: keep-alive` comments every 15 seconds while prefilling so clients with 120-second idle read timeouts (such as Raycast AI) stay connected across large tool responses.
 * **Grouped full-attention decode kernel & long-context guards** ported from `drumih/turbo-fieldfare` (`#182` and `#195`): 6–7.5× faster full-attention decode kernels on M4 across 4k–64k context, `maxPositionEmbeddings` (`262,144`) bounds validation before KV allocation, and support for multiple leading `system` messages.
 * **Optional full-prompt logging (`--log-prompts` / `ANE_FIELDFARE_LOG_PROMPTS`):** appends rendered prompts, sampling settings, tool lists, and system-turn character splits to a file for debugging client prompts.
-* **macOS SwiftBar menu bar plugin** in [`extras/swiftbar/`](extras/swiftbar/README.md) for managing the server, switching context window (`16k`–`128k`) and runtime flags, and tailing logs.
+* **macOS SwiftBar menu bar plugin** in [`extras/swiftbar/`](extras/swiftbar/README.md) for managing the server, switching context window (`16k`–`128k`) and runtime flags, clearing the prompt cache, and tailing logs.
 
 ## Architecture
 
@@ -186,6 +186,8 @@ expect OpenRouter's base URL can use `http://127.0.0.1:8080/api/v1`.
 | `--temperature`, `--top-k`, `--top-p`, `--max-tokens` | Defaults for requests that leave the field out. Default 0.2, 64, 0.95 (the CLI's), and the rest of the context. |
 | `--backend`, `--fault-policy`, `--early-expert-read` | As for the CLI. |
 | `--log-prompts <file>` | Append full rendered prompts and token/tool metadata to `<file>`. Also `ANE_FIELDFARE_LOG_PROMPTS`. |
+| `--kv-cache-dir <dir\|off>` | Where prompt-cache snapshots are kept for the next run. Default `~/Library/Caches/ane-fieldfare/kv`; `off` deletes them on exit. |
+| `--kv-cache-max-gb <n>` | Disk space snapshots may take; the least recently used go first. Default 8. |
 
 A macOS menu bar controller for [SwiftBar](https://github.com/swiftbar/SwiftBar) is included under [`extras/swiftbar/`](extras/swiftbar/README.md).
 
@@ -225,6 +227,14 @@ cache in RAM and spills recent conversation and static system+tools prefix
 snapshots (including DFlash drafter state) to disk, so follow-up turns,
 interleaved chats, and new chats sharing the same system prompt and tools
 prefill only the uncached suffix.
+
+Snapshots are kept in `~/Library/Caches/ane-fieldfare/kv` for the next run and
+are discarded if the model changes. They contain the prompts' tokens, readable
+only by your user account. Delete the `.kv` files at any time, even while the
+server runs, or pass `--kv-cache-dir off` to keep nothing after exit. A second
+server running at the same time keeps its own temporary snapshots. A
+sliding-window layer's snapshot holds only the rows later tokens can still
+read, and a request that would need older ones is prefilled again instead.
 
 **Errors** use OpenAI's shape, `{"error": {"message", "type", "param",
 "code"}}`: 400 for invalid requests, 401 for a missing or wrong key, 404, 405,

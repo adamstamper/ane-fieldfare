@@ -412,12 +412,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         prefillChunkState.markCommitted()
     }
 
-    /// Drains pending GPU work and writes the target KV cache to `fd`.
-    public func writeKVSnapshot(to fd: Int32) throws -> Int {
+    /// Drains pending GPU work and writes the target KV cache to `fd`; see
+    /// `KVCacheManager.writeSnapshot`.
+    public func writeKVSnapshot(to fd: Int32, rewindSlack: Int) throws -> (bytes: Int, minimumPosition: Int) {
         let fence = try ctx.makeCommandBuffer()
         fence.commit()
         fence.waitUntilCompleted()
-        return try kv.writeSnapshot(to: fd)
+        return try kv.writeSnapshot(to: fd, rewindSlack: rewindSlack)
     }
 
     /// Restores the target KV cache from `fd` and clears per-turn head state.
@@ -866,7 +867,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     /// Whether `rewind(to:)` can return to `position`: it must be cached, and
     /// the sliding-window rings must still hold its window.
     public func canRewind(to position: Int) -> Bool {
-        position > 0 && position <= kv.position && kv.highWaterPosition - position <= kv.maxRewindTokens
+        position > 0 && kv.canRewind(to: position)
     }
 
     public func canReuse(prefix position: Int) -> Bool { canRewind(to: position) }
@@ -883,7 +884,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             throw PrefillError.prefillCursorMismatch(
                 "cannot rewind KV from \(kv.position) to \(position); "
                     + "high water \(kv.highWaterPosition), "
-                    + "ring slack \(kv.maxRewindTokens)")
+                    + "ring slack \(kv.maxRewindTokens), "
+                    + "sliding rows from \(kv.slidingRowsStart)")
         }
         kv.rewind(to: position)
         prefillChunkState.markCommitted()
@@ -1546,6 +1548,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                            queryCount: t, topK: cfg.topKExperts)
                 .filter { $0.weight != 0 }
             let plan = try planRoutedTiles(layer: L, pairs: pairs, rows: t)
+            prefillUnionExpertsAfterCap &+= UInt64(plan.routes.groups.count)
             let routedWallStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             var routedOnHost = true
             if let guest = supervisor.routedPrefill(layer: L, rows: t) {

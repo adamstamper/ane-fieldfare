@@ -16,6 +16,7 @@ public struct ServerOptions: Sendable, Equatable {
     public var faultPolicy: RuntimeFaultPolicy = RuntimeConfiguration().faultPolicy
     public var earlyExpertRead: RuntimeEarlyExpertRead = RuntimeConfiguration().earlyExpertRead
     public var promptLogPath: String?
+    public var snapshotStorage = KVSnapshotStorage()
 
     public init(model: String) {
         self.model = model
@@ -62,6 +63,12 @@ public struct ServerOptions: Sendable, Equatable {
       --log-prompts <file>       Append full rendered prompts and token/tool
                                  summaries to <file>. Also read from
                                  \(promptLogEnvironmentVariable).
+      --kv-cache-dir <dir|off>   Where prompt-cache snapshots are kept for the
+                                 next run (default
+                                 ~/Library/Caches/ane-fieldfare/kv). They
+                                 contain the prompts' tokens. off deletes
+                                 them when the server exits.
+      --kv-cache-max-gb <int>    Disk space snapshots may take (default 8).
       --help                     Show this message.
     """
 
@@ -91,6 +98,11 @@ public struct ServerOptions: Sendable, Equatable {
                 options.modelID = try cursor.value(for: flag, as: String.self) { !$0.isEmpty }
             case "--api-key":
                 options.apiKey = try cursor.value(for: flag, as: String.self) { !$0.isEmpty }
+            case "--kv-cache-dir":
+                let path = try cursor.value(for: flag, as: String.self) { !$0.isEmpty }
+                options.snapshotStorage.directory = path == "off" ? nil : URL(fileURLWithPath: path, isDirectory: true)
+            case "--kv-cache-max-gb":
+                options.snapshotStorage.maxBytes = try cursor.value(for: flag, as: Int.self) { (1...1024).contains($0) } << 30
             case "--max-queue":
                 options.maxQueue = try cursor.value(for: flag, as: Int.self) { $0 >= 0 }
             case "--temperature":
@@ -149,7 +161,8 @@ public func runServer(options: ServerOptions,
                 maxContext: options.maxContext,
                 backend: options.backend,
                 faultPolicy: options.faultPolicy,
-                earlyExpertRead: options.earlyExpertRead),
+                earlyExpertRead: options.earlyExpertRead,
+                snapshotStorage: options.snapshotStorage),
             tokenizer: tokenizer)
         let drafterNote = engine.hasDrafter ? ", drafter on" : ""
         let loaded = loadStarted.duration(to: .now).components
