@@ -79,7 +79,8 @@ args_signature() {
     printf 'key:%s\n' "$(printf '%s' "$API_KEY" | shasum | cut -c1-12)"
 }
 
-# Prints the server PID if it is running. Adopts a server started outside the menu.
+# Prints the server PID if it is running. Adopts a server started outside the menu
+# with this port; one on another port, such as a benchmark's, is not ours.
 server_pid() {
     local pid
     if [ -f "$PID_FILE" ]; then
@@ -90,7 +91,7 @@ server_pid() {
         fi
         rm -f "$PID_FILE"
     fi
-    pid=$(pgrep -f "/ANEFieldfareServer( |$)" 2>/dev/null | head -1)
+    pid=$(pgrep -f "/ANEFieldfareServer .*--port $PORT( |$)" 2>/dev/null | head -1)
     if [ -n "$pid" ]; then
         echo "$pid" > "$PID_FILE"
         rm -f "$ARGS_FILE"
