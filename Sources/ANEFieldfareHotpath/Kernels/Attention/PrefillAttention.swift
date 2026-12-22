@@ -26,15 +26,25 @@ struct PrefillAttentionParams: Sendable, Equatable {
 final class PrefillAttention {
     private let context: MetalContext
     private let psoCausalTiled: any MTLComputePipelineState
+    /// One softmax state per (query, head, key chunk) between the passes of a
+    /// split dispatch: its maximum, its weight sum, its weighted values.
+    /// Layers run in order on one queue, so they share it.
+    private let chunkMax, chunkSum, chunkOut: any MTLBuffer
+    /// Queries times key chunks a split dispatch may use.
+    private static let maxSplitStates = 64
 
     init(context: MetalContext) throws {
         self.context = context
         self.psoCausalTiled = try context.pipeline("attention_prefill_causal_tiled")
+        let states = Self.maxSplitStates * 16 * MemoryLayout<Float>.stride
+        chunkMax = try context.device.newBuffer(length: states, options: .storageModePrivate)
+        chunkSum = try context.device.newBuffer(length: states, options: .storageModePrivate)
+        chunkOut = try context.device.newBuffer(length: states * 512, options: .storageModePrivate)
     }
 
     /// Gemma's shapes without a bidirectional block run the grouped-query
     /// tensor kernel, other head sizes 256 and 512 the SIMD kernel, and the
-    /// rest the tiled kernel.
+    /// rest the tiled kernel. `keyChunks` overrides `keyChunkCount`, for tests.
     func encodeCausal(commandBuffer: any MTLCommandBuffer,
                       q: any MTLBuffer,
                       k: any MTLBuffer,
@@ -42,11 +52,19 @@ final class PrefillAttention {
                       out: any MTLBuffer,
                       params: PrefillAttentionParams,
                       kvRingCapacity: UInt32,
-                      layerKind: PrefillAttentionLayerKind) throws {
+                      layerKind: PrefillAttentionLayerKind,
+                      keyChunks: Int? = nil) throws {
         let params = Self.effective(params, layerKind: layerKind)
         if let shape = Self.gqaTensorShape(params) {
-            let constants = kvRingCapacity > 0
+            var constants = kvRingCapacity > 0
                 ? [MetalFunctionConstant(index: 76, value: .uint32(kvRingCapacity))] : []
+            let chunks = keyChunks ?? Self.keyChunkCount(params)
+            if chunks > 1 {
+                constants.append(MetalFunctionConstant(index: 78, value: .uint32(UInt32(chunks))))
+                try encodeSplit(commandBuffer, try context.pipeline(shape.name, constants: constants),
+                                q: q, k: k, v: v, out: out, params: params, shape: shape, chunks: chunks)
+                return
+            }
             let pipeline = try context.pipeline(shape.name, constants: constants)
             let queries = 16 / shape.heads
             try dispatch(commandBuffer, pipeline, q: q, k: k, v: v, out: out, params: params,
@@ -76,6 +94,55 @@ final class PrefillAttention {
         case (512, 8): return ("attention_prefill_gqa_tensorops_d512_h8", 8, 256)
         default: return nil
         }
+    }
+
+    /// How many chunks to cut the keys into: enough for a small block's
+    /// threadgroups to fill the GPU, 1 when the queries do that themselves.
+    /// Best or within noise of it on a 10-core M4 from 512 to 64,000 keys.
+    static func keyChunkCount(_ p: PrefillAttentionParams) -> Int {
+        // The merge writes rows without padding.
+        guard p.oTokenStrideElements == p.numQHeads * p.headDim else { return 1 }
+        return switch p.queryCount {
+        case ...2: 8
+        case ...8: 4
+        default: 1
+        }
+    }
+
+    /// The grouped-query kernel over `chunks` key chunks, then the merge.
+    private func encodeSplit(_ commandBuffer: any MTLCommandBuffer, _ pipeline: any MTLComputePipelineState,
+                             q: any MTLBuffer, k: any MTLBuffer, v: any MTLBuffer, out: any MTLBuffer,
+                             params: PrefillAttentionParams, shape: (name: String, heads: Int, threads: Int),
+                             chunks: Int) throws {
+        let queries = Int(params.queryCount), heads = Int(params.numQHeads)
+        precondition(queries * chunks <= Self.maxSplitStates && heads <= 16, "split attention scratch is too small")
+        precondition(params.oTokenStrideElements == params.numQHeads * params.headDim,
+                     "split attention writes contiguous rows")
+        precondition(shape.threads <= pipeline.maxTotalThreadsPerThreadgroup,
+                     "prefill attention needs \(shape.threads) threads per threadgroup")
+        let partial = try commandBuffer.makeTracedComputeEncoder()
+        partial.setComputePipelineState(pipeline)
+        for (i, buffer) in [q, k, v, out].enumerated() { partial.setBuffer(buffer, offset: 0, index: i) }
+        partial.setValue(params, index: 4)
+        for (i, buffer) in [chunkMax, chunkSum, chunkOut].enumerated() { partial.setBuffer(buffer, offset: 0, index: 5 + i) }
+        let perGroup = 16 / shape.heads
+        partial.dispatchThreadgroups(
+            MTLSize(width: (queries + perGroup - 1) / perGroup, height: heads / shape.heads, depth: chunks),
+            threadsPerThreadgroup: MTLSize(width: shape.threads, height: 1, depth: 1))
+        partial.endEncoding()
+
+        // The decode merge takes one row of heads; a block is just more heads.
+        let combine = try commandBuffer.makeTracedComputeEncoder()
+        combine.setComputePipelineState(try context.pipeline("attention_decode_combine", constants: [
+            MetalFunctionConstant(index: 60, value: .uint32(params.headDim)),
+            MetalFunctionConstant(index: 65, value: .uint32(UInt32(chunks))),
+        ]))
+        for (i, buffer) in [chunkMax, chunkSum, chunkOut, out].enumerated() { combine.setBuffer(buffer, offset: 0, index: i) }
+        combine.setValue(params.headDim, index: 4)
+        combine.setValue(UInt32(chunks), index: 5)
+        combine.dispatchThreadgroups(MTLSize(width: queries * heads, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        combine.endEncoding()
     }
 
     /// The tiled kernel, for any head size; the reference the others match.

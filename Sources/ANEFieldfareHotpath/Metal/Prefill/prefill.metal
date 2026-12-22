@@ -1027,7 +1027,15 @@ kernel void attention_prefill_causal_tiled(
 // inputs much more slowly. Causal; sliding layers start at their window and
 // cut key blocks where their cache ring (function constant 76) wraps. No
 // bidirectional block. Ported from the Flint fork's head-size-128 kernel.
+//
+// A few query rows make only a few threadgroups, each walking every key, and
+// leave most of the GPU idle. With function constant 78 above 1 the keys are
+// cut into that many chunks along the grid's z: each threadgroup writes its
+// chunk's unnormalized softmax state and `attention_decode_combine` merges
+// them.
 constant constexpr int kGQATensorRows = 16;
+constant uint FC_PREFILL_KEY_CHUNKS [[function_constant(78)]];
+constant bool kPrefillSplitKeys = is_function_constant_defined(FC_PREFILL_KEY_CHUNKS) && FC_PREFILL_KEY_CHUNKS > 1u;
 
 template <int HeadDim, int Heads, int Keys, int SimdGroups>
 kernel void attention_prefill_gqa_tensorops(
@@ -1036,6 +1044,9 @@ kernel void attention_prefill_gqa_tensorops(
     device half* V [[buffer(2)]],
     device half* O [[buffer(3)]],
     constant PrefillAttentionParams& p [[buffer(4)]],
+    device float* chunkMax [[buffer(5), function_constant(kPrefillSplitKeys)]],   // [query][head][chunk]
+    device float* chunkSum [[buffer(6), function_constant(kPrefillSplitKeys)]],
+    device float* chunkOut [[buffer(7), function_constant(kPrefillSplitKeys)]],   // [query][head][chunk][HeadDim]
     uint3 tg [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]]
 ) {
@@ -1110,9 +1121,16 @@ kernel void attention_prefill_gqa_tensorops(
         key_end = max(key_end, prefill_attention_last_exclusive(p, p.startPosition + q0 + ql));
     }
     const uint first_abs = p.startPosition + q0;
-    const uint key_begin = p.slidingWindow && first_abs + 1u > p.slidingWindow
+    uint key_begin = p.slidingWindow && first_abs + 1u > p.slidingWindow
         ? first_abs + 1u - p.slidingWindow : 0u;
     const uint ring = is_function_constant_defined(FC_PREFILL_KV_RING_CAP) ? FC_PREFILL_KV_RING_CAP : 0u;
+
+    if (kPrefillSplitKeys) {
+        const uint chunk_blocks = ((key_end - key_begin + uint(Keys) - 1u) / uint(Keys)
+                                   + FC_PREFILL_KEY_CHUNKS - 1u) / FC_PREFILL_KEY_CHUNKS;
+        key_begin = min(key_end, key_begin + tg.z * chunk_blocks * uint(Keys));
+        key_end = min(key_end, key_begin + chunk_blocks * uint(Keys));
+    }
 
     // Blocks of up to `Keys` keys, cut where a sliding layer's ring wraps.
     uint block_keys = 0u;
@@ -1185,6 +1203,12 @@ kernel void attention_prefill_gqa_tensorops(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    if (kPrefillSplitKeys && lid < uint(kGQATensorRows) && lid / uint(Heads) < live_queries) {
+        const uint state = ((q0 + lid / uint(Heads)) * p.numQHeads + qh0 + lid % uint(Heads))
+            * FC_PREFILL_KEY_CHUNKS + tg.z;
+        chunkMax[state] = row_max[lid];
+        chunkSum[state] = row_sum[lid];
+    }
     #pragma clang loop unroll(full)
     for (int e = 0; e < output_accumulator.get_capacity(); ++e) {
         if (!output_accumulator.is_valid_element(e)) continue;
@@ -1192,6 +1216,11 @@ kernel void attention_prefill_gqa_tensorops(
         const uint d = uint(position[0]), row = uint(position[1]);
         const uint ql = row / uint(Heads), h = row % uint(Heads);
         if (ql >= live_queries) continue;
+        if (kPrefillSplitKeys) {
+            const uint state = ((q0 + ql) * p.numQHeads + qh0 + h) * FC_PREFILL_KEY_CHUNKS + tg.z;
+            chunkOut[state * uint(HeadDim) + d] = output_accumulator[e];
+            continue;
+        }
         const float denominator = row_sum[row];
         O[(q0 + ql) * p.oTokenStrideElements + (qh0 + h) * uint(HeadDim) + d] =
             denominator > 0.0f ? half(output_accumulator[e] / denominator) : half(0.0f);
@@ -1201,7 +1230,7 @@ kernel void attention_prefill_gqa_tensorops(
 #define ATTENTION_PREFILL_GQA_TENSOROPS(NAME, D, H, KEYS, SG)                              \
     template [[host_name(NAME)]] kernel void attention_prefill_gqa_tensorops<D, H, KEYS, SG>( \
         device const half*, device half*, device half*, device half*,                     \
-        constant PrefillAttentionParams&, uint3, uint);
+        constant PrefillAttentionParams&, device float*, device float*, device float*, uint3, uint);
 // Gemma's sliding layers (head size 256, two query heads a KV head) and full
 // layers (512, eight).
 ATTENTION_PREFILL_GQA_TENSOROPS("attention_prefill_gqa_tensorops_d256_h2", 256, 2, 128, 4)

@@ -216,13 +216,23 @@ kernel void dflash_store_context_kv(
 /// Block attention: R queries at positions [ctx, ctx + R) against context
 /// keys [0, ctx) from the cache ring (slot = position % capacity) and the
 /// block's own R keys, ctx = state.context. Sliding layers are causal inside
-/// the block and windowed; the full layer sees the whole block. One SIMD
-/// group per (query, head); lane l owns dims [4l, 4l + 4).
+/// the block and windowed; the full layer sees the whole block.
+///
+/// Runs on the SIMD-group matrix units, with the keys (context, then the
+/// block's own) cut into `chunks` along tg.y so a short block still fills
+/// the GPU. A SIMD group takes the 8 rows of two queries
+/// under the four query heads of KV head tg.x, 8 keys at a time; the SIMD
+/// groups of a threadgroup read the same keys together. Each writes its
+/// chunk's softmax state for `dflash_block_attention_combine`.
+///
+/// Lane l holds row fm and columns fn, fn + 1 of an 8x8 (see
+/// dequant_int4_gemv_rows_mma). The 128 dims are 16 matrices of 8: dim
+/// 16c + t is column c of matrix t, so each lane loads runs of 16.
 kernel void dflash_block_attention(
     device const bfloat*      qkv      [[buffer(0)]],   // [R][H + 2 KV][128]
     device const bfloat*      kCache   [[buffer(1)]],   // [capacity][KV][128]
     device const bfloat*      vCache   [[buffer(2)]],
-    device bfloat*            out      [[buffer(3)]],   // [R][H][128]
+    device float*             chunkMax [[buffer(3)]],   // [R][H][chunks]
     device const DFlashState& state    [[buffer(4)]],
     constant uint&            H        [[buffer(5)]],
     constant uint&            KV       [[buffer(6)]],
@@ -230,45 +240,118 @@ kernel void dflash_block_attention(
     constant uint&            sliding  [[buffer(8)]],
     constant uint&            window   [[buffer(9)]],
     constant uint&            capacity [[buffer(10)]],
-    uint2 tg   [[threadgroup_position_in_grid]],    // x = head, y = query
+    constant uint&            chunks   [[buffer(11)]],
+    device float*             chunkSum [[buffer(12)]],
+    device float*             chunkOut [[buffer(13)]],  // [R][H][chunks][128]
+    uint2 tg   [[threadgroup_position_in_grid]],        // x = KV head, y = chunk
+    uint sg    [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
-    const uint h = tg.x, r = tg.y;
-    const uint kvh = h / (H / KV);
+    constexpr uint heads = 4u;
+    constexpr float none = -1e30f;
+    const uint fm = 4u * ((lane >> 4) & 1u) + ((lane >> 1) & 3u);
+    const uint fn = 4u * ((lane >> 3) & 1u) + 2u * (lane & 1u);
+    const uint kvh = tg.x, r = 2u * sg + fm / heads, h = kvh * heads + fm % heads;
+    const bool live = r < R;
     const uint rowWidth = (H + 2u * KV) * kDFlashHeadDim;
-    const uint ctxLen = state.context;
-    const float scale = rsqrt(float(kDFlashHeadDim));
-    device const bfloat* qr = qkv + r * rowWidth + h * kDFlashHeadDim + 4u * lane;
-    const float4 qv = float4(float(qr[0]), float(qr[1]), float(qr[2]), float(qr[3])) * scale;
+    const uint ctxLen = state.context, total = ctxLen + R;
+
+    // This row's visible keys, and the threadgroup's share of the block's.
     const uint qpos = ctxLen + r;
-    float m = -INFINITY, l = 0.0f;
+    const uint rowFirst = (sliding != 0u && qpos + 1u > window) ? qpos + 1u - window : 0u;
+    const uint rowEnd = sliding != 0u ? qpos + 1u : total;
+    const uint first = (sliding != 0u && ctxLen + 1u > window) ? ctxLen + 1u - window : 0u;
+    const uint share = ((total - first + 7u) / 8u + chunks - 1u) / chunks * 8u;
+    const uint begin = min(total, first + tg.y * share), end = min(total, begin + share);
+
+    simdgroup_float8x8 q[16], acc[16];
+    const float scale = rsqrt(float(kDFlashHeadDim));
+    device const bfloat* qr = qkv + min(r, R - 1u) * rowWidth + h * kDFlashHeadDim + 16u * fn;
+    for (uint t = 0; t < 16u; ++t) {
+        q[t].thread_elements()[0] = live ? float(qr[t]) * scale : 0.0f;
+        q[t].thread_elements()[1] = live ? float(qr[16u + t]) * scale : 0.0f;
+        acc[t] = simdgroup_float8x8(0.0f);
+    }
+    float m = none, l = 0.0f;
+
+    // Key `key`'s row in the cache ring, or past the context in the block.
+    auto row = [&](device const bfloat* cache, uint inBlock, uint key) {
+        return key < ctxLen ? cache + ((key % capacity) * KV + kvh) * kDFlashHeadDim
+                            : qkv + (key - ctxLen) * rowWidth + (inBlock + kvh) * kDFlashHeadDim;
+    };
+    for (uint j = begin; j < end; j += 8u) {
+        const uint last = end - 1u;
+        device const bfloat* k0 = row(kCache, H, min(j + fn, last)) + 16u * fm;
+        device const bfloat* k1 = row(kCache, H, min(j + fn + 1u, last)) + 16u * fm;
+        simdgroup_float8x8 s(0.0f);
+        for (uint t = 0; t < 16u; ++t) {
+            simdgroup_float8x8 k;
+            k.thread_elements()[0] = float(k0[t]);
+            k.thread_elements()[1] = float(k1[t]);
+            simdgroup_multiply_accumulate(s, q[t], k, s);
+        }
+        const uint2 key = uint2(j + fn, j + fn + 1u);
+        const bool2 seen = live && key < end && key >= rowFirst && key < rowEnd;
+        const float2 score = select(float2(none), float2(s.thread_elements()[0], s.thread_elements()[1]), seen);
+        // A row's four lanes differ in bits 0 and 3.
+        float mn = max(score.x, score.y);
+        mn = max(mn, simd_shuffle_xor(mn, 1u));
+        mn = max(m, max(mn, simd_shuffle_xor(mn, 8u)));
+        const float2 w = select(float2(0.0f), exp(score - mn), seen);
+        const float c = exp(m - mn);
+        float sum = w.x + w.y;
+        sum += simd_shuffle_xor(sum, 1u);
+        sum += simd_shuffle_xor(sum, 8u);
+        l = l * c + sum;
+        m = mn;
+        simdgroup_float8x8 p;
+        p.thread_elements()[0] = w.x;
+        p.thread_elements()[1] = w.y;
+        device const bfloat* vr = row(vCache, H + KV, min(j + fm, last)) + 16u * fn;
+        for (uint t = 0; t < 16u; ++t) {
+            simdgroup_float8x8 v;
+            v.thread_elements()[0] = float(vr[t]);
+            v.thread_elements()[1] = float(vr[16u + t]);
+            acc[t].thread_elements()[0] *= c;
+            acc[t].thread_elements()[1] *= c;
+            simdgroup_multiply_accumulate(acc[t], p, v, acc[t]);
+        }
+    }
+    if (!live) return;
+    const uint index = (r * H + h) * chunks + tg.y;
+    if (fn == 0u) { chunkMax[index] = m; chunkSum[index] = l; }
+    device float* o = chunkOut + index * kDFlashHeadDim + 16u * fn;
+    for (uint t = 0; t < 16u; ++t) {
+        o[t] = acc[t].thread_elements()[0];
+        o[16u + t] = acc[t].thread_elements()[1];
+    }
+}
+
+/// Merges each (query, head)'s chunks: the softmax states rescaled to their
+/// common maximum. One SIMD group per output row; lane l owns [4l, 4l + 4).
+kernel void dflash_block_attention_combine(
+    device const float* chunkMax [[buffer(0)]],
+    device const float* chunkSum [[buffer(1)]],
+    device const float* chunkOut [[buffer(2)]],
+    device bfloat*      out      [[buffer(3)]],   // [R][H][128]
+    constant uint&      chunks   [[buffer(4)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    device const float* m = chunkMax + row * chunks;
+    float top = m[0];
+    for (uint c = 1; c < chunks; ++c) top = max(top, m[c]);
+    float sum = 0.0f;
     float4 acc = 0.0f;
-    const uint first = (sliding != 0u && qpos + 1u > window) ? qpos + 1u - window : 0u;
-    for (uint j = first; j < ctxLen; ++j) {
-        const uint slot = j % capacity;
-        device const bfloat* kr = kCache + (slot * KV + kvh) * kDFlashHeadDim + 4u * lane;
-        const float s = simd_sum(dot(qv, float4(float(kr[0]), float(kr[1]), float(kr[2]), float(kr[3]))));
-        const float mn = max(m, s);
-        const float c = exp(m - mn), p = exp(s - mn);
-        device const bfloat* vr = vCache + (slot * KV + kvh) * kDFlashHeadDim + 4u * lane;
-        acc = acc * c + p * float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
-        l = l * c + p;
-        m = mn;
+    for (uint c = 0; c < chunks; ++c) {
+        const float w = exp(m[c] - top);
+        sum += w * chunkSum[row * chunks + c];
+        device const float* o = chunkOut + (row * chunks + c) * kDFlashHeadDim + 4u * lane;
+        acc += w * float4(o[0], o[1], o[2], o[3]);
     }
-    const uint last = sliding != 0u ? r + 1u : R;
-    for (uint j = 0; j < last; ++j) {
-        device const bfloat* kr = qkv + j * rowWidth + (H + kvh) * kDFlashHeadDim + 4u * lane;
-        const float s = simd_sum(dot(qv, float4(float(kr[0]), float(kr[1]), float(kr[2]), float(kr[3]))));
-        const float mn = max(m, s);
-        const float c = exp(m - mn), p = exp(s - mn);
-        device const bfloat* vr = qkv + j * rowWidth + (H + KV + kvh) * kDFlashHeadDim + 4u * lane;
-        acc = acc * c + p * float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
-        l = l * c + p;
-        m = mn;
-    }
-    acc /= l;
-    device bfloat* o = out + (r * H + h) * kDFlashHeadDim + 4u * lane;
-    o[0] = bfloat(acc.x); o[1] = bfloat(acc.y); o[2] = bfloat(acc.z); o[3] = bfloat(acc.w);
+    acc /= sum;
+    device bfloat* o = out + row * kDFlashHeadDim + 4u * lane;
+    for (uint i = 0; i < 4u; ++i) o[i] = bfloat(acc[i]);
 }
 
 /// act[r][j] = silu(gate[r][j]) * up[r][j], from fused gate|up rows

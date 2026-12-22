@@ -45,7 +45,7 @@ public final class DFlashDrafter {
     private let int4: DequantInt4GEMV
     private let head: LMHeadChainInt4
     private let embedPSO, normF32PSO, normBF16PSO, addNormPSO, addHeadRowsPSO, qkNormRopePSO, storeKVPSO,
-                attentionPSO, siluPSO, gatherPSO, finishPSO, acceptPSO: any MTLComputePipelineState
+                attentionPSO, attentionCombinePSO, siluPSO, gatherPSO, finishPSO, acceptPSO: any MTLComputePipelineState
     private let kCache: [any MTLBuffer]
     private let vCache: [any MTLBuffer]
     /// Slots per layer's K/V cache: a sliding layer keeps only its window
@@ -53,6 +53,9 @@ public final class DFlashDrafter {
     private let cacheCapacity: [Int]
     // Draft scratch, `maxRows` rows each.
     private let residual, normed, qkv, attention, delta, gateUp, act, headRows, picks: any MTLBuffer
+    /// Softmax states per (row, head, key chunk) between the two attention
+    /// passes: maximum, weight sum, weighted values.
+    private let chunkMax, chunkSum, chunkOut: any MTLBuffer
     // Context-update scratch.
     private let feature, contextHidden, contextKV: any MTLBuffer
 
@@ -88,6 +91,7 @@ public final class DFlashDrafter {
         qkNormRopePSO = try context.pipeline("dflash_block_qk_norm_rope")
         storeKVPSO = try context.pipeline("dflash_store_context_kv")
         attentionPSO = try context.pipeline("dflash_block_attention")
+        attentionCombinePSO = try context.pipeline("dflash_block_attention_combine")
         siluPSO = try context.pipeline("dflash_silu_mul")
         gatherPSO = try context.pipeline("dflash_gather_features")
         finishPSO = try context.pipeline("dflash_finish_block")
@@ -112,6 +116,10 @@ public final class DFlashDrafter {
         normed = try buffer(rows * D * bf, "normed")
         qkv = try buffer(rows * config.qkvWidth * bf, "qkv")
         attention = try buffer(rows * config.qWidth * bf, "attention")
+        let states = (1...rows).map { $0 * Self.keyChunks(rows: $0) }.reduce(0, max) * config.heads
+        chunkMax = try buffer(states * 4, "chunkMax")
+        chunkSum = try buffer(states * 4, "chunkSum")
+        chunkOut = try buffer(states * config.qWidth / config.heads * 4, "chunkOut")
         delta = try buffer(rows * D * bf, "delta")
         gateUp = try buffer(rows * 2 * F * bf, "gateUp")
         act = try buffer(rows * F * bf, "act")
@@ -298,6 +306,10 @@ public final class DFlashDrafter {
         return drafts(count: count).tokens
     }
 
+    /// Key chunks for a block of `rows`: enough threadgroups to fill the GPU
+    /// (measured on a 10-core M4).
+    static func keyChunks(rows: Int) -> Int { rows <= 4 ? 8 : 4 }
+
     /// Sets the block's anchor and mask rows for a host-driven draft.
     private func setAnchor(_ anchor: Int32) {
         let ids = unsafe block.contents().bindMemory(to: UInt32.self, capacity: Self.maxRows)
@@ -354,6 +366,7 @@ public final class DFlashDrafter {
         }
         GPUTrace.setScope("draft")
         let D = config.hiddenSize, F = config.intermediateSize
+        let chunks = Self.keyChunks(rows: R)
         let emb = model.embedding
         do {
             let enc = try cb.makeTracedComputeEncoder()
@@ -393,16 +406,28 @@ public final class DFlashDrafter {
                 enc.setBuffer(qkv, offset: 0, index: 0)
                 enc.setBuffer(kCache[l], offset: 0, index: 1)
                 enc.setBuffer(vCache[l], offset: 0, index: 2)
-                enc.setBuffer(attention, offset: 0, index: 3)
+                enc.setBuffer(chunkMax, offset: 0, index: 3)
                 enc.setBuffer(state, offset: 0, index: 4)
                 let params: [UInt32] = [UInt32(config.heads), UInt32(config.kvHeads), UInt32(R),
                                         config.slidingLayers[l] ? 1 : 0,
                                         UInt32(min(config.slidingWindow, Int(UInt32.max))),
-                                        UInt32(cacheCapacity[l])]
+                                        UInt32(cacheCapacity[l]), UInt32(chunks)]
                 for i in params.indices { enc.setValue(params[i], index: 5 + i) }
-                enc.dispatchThreadgroups(MTLSize(width: config.heads, height: R, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                enc.setBuffer(chunkSum, offset: 0, index: 12)
+                enc.setBuffer(chunkOut, offset: 0, index: 13)
+                // One SIMD group per two rows, sharing the threadgroup's keys.
+                enc.dispatchThreadgroups(MTLSize(width: config.kvHeads, height: chunks, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 32 * ((R + 1) / 2), height: 1, depth: 1))
                 enc.endEncoding()
+                let combine = try cb.makeTracedComputeEncoder()
+                combine.setComputePipelineState(attentionCombinePSO)
+                for (i, buffer) in [chunkMax, chunkSum, chunkOut, attention].enumerated() {
+                    combine.setBuffer(buffer, offset: 0, index: i)
+                }
+                combine.setValue(UInt32(chunks), index: 4)
+                combine.dispatchThreadgroups(MTLSize(width: R * config.heads, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                combine.endEncoding()
             }
             try project(cb, layer.o, x: attention, y: delta, rows: R)
             try addNorm(cb, weight: layer.postAttentionNorm, rows: R)

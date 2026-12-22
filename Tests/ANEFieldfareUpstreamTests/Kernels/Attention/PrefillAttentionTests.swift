@@ -73,7 +73,11 @@ import ANEFieldfareValidationSupport
     /// window plus the chunk) and 512 over 2 (full layers).
     @Test(arguments: [(256, 8, 0, 7, 0, 0), (256, 8, 61, 70, 0, 0), (256, 8, 0, 70, 13, 0),
                       (256, 8, 300, 150, 200, 0), (256, 8, 500, 150, 200, 360), (256, 8, 700, 90, 200, 291),
-                      (512, 2, 0, 7, 0, 0), (512, 2, 61, 70, 0, 0), (512, 2, 0, 130, 0, 0), (512, 2, 1_000, 5, 0, 0)])
+                      (512, 2, 0, 7, 0, 0), (512, 2, 61, 70, 0, 0), (512, 2, 0, 130, 0, 0), (512, 2, 1_000, 5, 0, 0),
+                      // Few enough rows to split the keys, some chunks empty.
+                      (256, 8, 500, 3, 200, 360), (256, 8, 700, 1, 200, 291), (256, 8, 700, 8, 200, 291),
+                      (512, 2, 0, 1, 0, 0), (512, 2, 1_300, 1, 0, 0), (512, 2, 1_300, 2, 0, 0),
+                      (512, 2, 1_300, 3, 0, 0), (512, 2, 1_300, 8, 0, 0), (512, 2, 1_300, 9, 0, 0)])
     func gqaTensorAttentionMatchesReference(
         _ shape: (headDim: Int, kvHeads: Int, start: Int, chunk: Int, window: Int, ring: Int)
     ) throws {

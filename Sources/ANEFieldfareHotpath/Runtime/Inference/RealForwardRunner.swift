@@ -1105,6 +1105,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             : UInt32(w.headDim / 2)
     }
 
+    /// Context lengths from which a decode step's attention runs on verify's
+    /// split-key kernel rather than the single-token ones, which are faster
+    /// for a few keys. On an M4 it halves a full layer's time at 19,000 keys
+    /// and takes a third of the time on a filled sliding window.
+    private static let splitDecodeFullKeys = 2048, splitDecodeSlidingKeys = 256
+
     /// Causal attention for `rows` query rows at `startPosition` over layer
     /// `L`'s cache; image rows in `bidirectionalBlock` also see each other.
     private func encodePrefillAttention(_ cb: any MTLCommandBuffer, layer L: Int, startPosition: Int, rows t: Int,
@@ -1815,7 +1821,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                     theta: w.isFull ? Float(cfg.fullRopeTheta) : Float(cfg.ropeTheta),
                                     rotatedPairs: ropePairs(w),
                                     eps: eps)
-            if w.isFull {
+            if Int(seqLen) >= (w.isFull ? Self.splitDecodeFullKeys : Self.splitDecodeSlidingKeys) {
+                try encodePrefillAttention(cb, layer: L, startPosition: position, rows: 1,
+                                           q: qScratch, out: attnOut, bidirectionalBlock: nil)
+            } else if w.isFull {
                 try attention.encodeFull(commandBuffer: cb,
                                          q: qScratch,
                                          k: kSlot.buffer, kOffset: 0,
