@@ -126,7 +126,7 @@ prompt runs on the Neural Engine (`hybrid-ane`) unless you pass `--backend metal
 
 | Option | What it does |
 | --- | --- |
-| `--backend hybrid-ane` | During prompt processing, the 8 chosen experts of every layer run on the ANE. Default. Needs the default `--expert-top-k 8`, no `--prefill-expert-cap` and prefill on; without them the CLI uses `metal`. If the ANE cannot be set up, startup fails rather than falling back. |
+| `--backend hybrid-ane` | During prompt processing, the 8 chosen experts of every layer run on the ANE. Default. Needs the default `--expert-top-k 8`, no `--prefill-expert-cap` and prefill on; without them the CLI uses `metal`. Chunks under 1,024 tokens, such as a follow-up chat turn, run on the GPU, which is faster for them. If the ANE cannot be set up, startup fails rather than falling back. |
 | `--backend metal` | Everything on the GPU. |
 | `--fault-policy fail-closed` | If the ANE fails mid-request, stop with an error. Default. |
 | `--fault-policy failover-metal` | If the ANE fails mid-request, stop using it and finish the request on the GPU, starting again from the layer that failed. |
@@ -141,6 +141,7 @@ prompt runs on the Neural Engine (`hybrid-ane`) unless you pass `--backend metal
 | `ANE_FIELDFARE_HOTPATH_PROFILE=1` | Write a JSON timing profile to stderr, including which work ran on the ANE and any ANE failures. |
 | `ANE_FIELDFARE_GPU_TRACE=<path>` | Record every GPU encoder's execution and the CPU's waits on one clock, and write a Chrome trace to `<path>` (open it at ui.perfetto.dev). `Scripts/profile/summarize.py <path>` prints GPU time per kernel and GPU idle time by what the CPU was doing. Costs no measurable speed. |
 | `ANE_FIELDFARE_ANE_ROUTED_PREFILL_LAYERS=n` | Use the ANE for layers `0..<n` only. |
+| `ANE_FIELDFARE_ANE_PREFILL_MIN_TOKENS=n` | Run prefill chunks shorter than `n` tokens on the GPU. Default 1024; 0 always uses the ANE. |
 | `ANE_FIELDFARE_HOT_HEAD=0` | `ANEFieldfareBench` only: turn off the [hot-vocabulary shortcut](#hot-vocabulary-shortcut). |
 | `ANE_FIELDFARE_HOST_ROUTED_VERIFY=1` | Plan every verify layer's experts on the CPU instead of routing them on the GPU. Slower; meant for checking the GPU routing. |
 | `ANE_FIELDFARE_VERIFY_BIND_TOP=n` | How many of each verify row's guessed experts the GPU routing can use. Default 20. |

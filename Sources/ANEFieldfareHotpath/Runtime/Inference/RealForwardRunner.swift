@@ -1548,8 +1548,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             let plan = try planRoutedTiles(layer: L, pairs: pairs, rows: t)
             let routedWallStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             var routedOnHost = true
-            prefillUnionExpertsAfterCap &+= UInt64(plan.routes.groups.count)
-            if let guest = supervisor.routedPrefill(layer: L) {
+            if let guest = supervisor.routedPrefill(layer: L, rows: t) {
                 let completed = try await supervisor.supervise(layer: L) {
                     try await guest.runLayer(model: model, layer: L, hidden: scratch.routedX,
                                              partials: scratch.routePartials, routes: plan.routes,

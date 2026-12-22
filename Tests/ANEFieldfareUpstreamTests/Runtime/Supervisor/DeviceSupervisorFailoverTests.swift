@@ -37,13 +37,18 @@ private func poison(_ buffer: any MTLBuffer, on context: MetalContext) throws {
         let closed = DeviceSupervisor(aneLayers: 2, faultPolicy: .failClosed, guest: NoGuest())
         await #expect(throws: Injected.self) { _ = try await closed.supervise(layer: 0) { throw Injected() } }
         #expect(closed.faults.map(\.action) == [.failedClosed])
-        #expect(closed.routedPrefill(layer: 1) != nil)
-        #expect(closed.routedPrefill(layer: 2) == nil)
+        #expect(closed.routedPrefill(layer: 1, rows: 1) != nil)
+        #expect(closed.routedPrefill(layer: 2, rows: 1) == nil)
+
+        let selective = DeviceSupervisor(aneLayers: 2, faultPolicy: .failClosed, guest: NoGuest(),
+                                         minimumGuestRows: 512)
+        #expect(selective.routedPrefill(layer: 0, rows: 511) == nil, "short chunks stay on Metal")
+        #expect(selective.routedPrefill(layer: 0, rows: 512) != nil)
 
         let failover = DeviceSupervisor(aneLayers: 2, faultPolicy: .failoverMetal, guest: NoGuest())
         #expect(try await !failover.supervise(layer: 1) { throw Injected() })
         #expect(failover.faults.map(\.action) == [.evictedToMetal])
-        #expect(failover.routedPrefill(layer: 0) == nil, "an evicted guest is never admitted again")
+        #expect(failover.routedPrefill(layer: 0, rows: 1) == nil, "an evicted guest is never admitted again")
         await #expect(throws: CancellationError.self) {
             _ = try await failover.supervise(layer: 0) { throw CancellationError() }
         }

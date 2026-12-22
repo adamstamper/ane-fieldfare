@@ -39,7 +39,7 @@ struct GuestFault: Equatable {
 /// keeps a complete routed-expert implementation. The guest runs routed
 /// prefill experts for layers `0..<aneLayers`.
 ///
-/// The forward loop asks `routedPrefill(layer:)` whether the guest is
+/// The forward loop asks `routedPrefill(layer:rows:)` whether the guest is
 /// admitted, and runs it through `supervise`, which applies the fault policy.
 /// An evicted guest is never admitted again, because a faulted ANE program
 /// may have lost its carrier state. Construction fails closed: a requested
@@ -48,6 +48,10 @@ struct GuestFault: Equatable {
 final class DeviceSupervisor {
     let aneLayers: Int
     let faultPolicy: RuntimeFaultPolicy
+    /// Chunks shorter than this run their routed experts on Metal. The guest
+    /// pays to expand every expert a chunk touches whatever its row count, so
+    /// a chat turn's few new tokens cost it almost as much as hundreds.
+    let minimumGuestRows: Int
     private let guest: any RoutedPrefillGuest?
     private(set) var evicted = false
     private(set) var faults: [GuestFault] = []
@@ -64,6 +68,19 @@ final class DeviceSupervisor {
         return count
     }
 
+    static let defaultMinimumGuestRows = 1024
+    static let minimumGuestRowsVariable = "ANE_FIELDFARE_ANE_PREFILL_MIN_TOKENS"
+
+    static func configuredMinimumGuestRows(
+        environment: [String: String] = ProcessInfo.processInfo.environment) throws -> Int {
+        guard let raw = environment[minimumGuestRowsVariable] else { return defaultMinimumGuestRows }
+        guard let rows = Int(raw), rows >= 0 else {
+            throw RuntimeEnvironmentError(variable: minimumGuestRowsVariable, value: raw,
+                                          expected: "a non-negative integer")
+        }
+        return rows
+    }
+
     convenience init(configuration: RuntimeConfiguration, model: Model, context: MetalContext) throws {
         let layers = try Self.aneLayerCount(backend: configuration.backend, numLayers: model.config.numLayers)
         var guest: any RoutedPrefillGuest?
@@ -75,18 +92,22 @@ final class DeviceSupervisor {
             }
             guest = try ANERoutedPrefillBackend(context: context, layers: layers)
         }
-        self.init(aneLayers: layers, faultPolicy: configuration.faultPolicy, guest: guest)
+        self.init(aneLayers: layers, faultPolicy: configuration.faultPolicy, guest: guest,
+                  minimumGuestRows: try Self.configuredMinimumGuestRows())
     }
 
     /// Places `guest` on layers `0..<aneLayers`; tests inject faulting guests.
-    init(aneLayers: Int, faultPolicy: RuntimeFaultPolicy, guest: any RoutedPrefillGuest?) {
+    init(aneLayers: Int, faultPolicy: RuntimeFaultPolicy, guest: any RoutedPrefillGuest?,
+         minimumGuestRows: Int = 0) {
         self.aneLayers = guest == nil ? 0 : aneLayers
         self.faultPolicy = faultPolicy
         self.guest = guest
+        self.minimumGuestRows = minimumGuestRows
     }
 
-    func routedPrefill(layer: Int) -> any RoutedPrefillGuest? {
-        !evicted && layer < aneLayers ? guest : nil
+    /// The guest, when it should run `layer` of a chunk of `rows` tokens.
+    func routedPrefill(layer: Int, rows: Int) -> any RoutedPrefillGuest? {
+        !evicted && layer < aneLayers && rows >= minimumGuestRows ? guest : nil
     }
 
     /// Run the guest under the fault policy. Returns true when the guest
@@ -115,6 +136,7 @@ final class DeviceSupervisor {
         [
             "fault_policy": faultPolicy.rawValue,
             "ane_layers": aneLayers,
+            "ane_minimum_rows": minimumGuestRows,
             "evicted": evicted,
             "faults": faults.map { ["layer": $0.layer, "message": $0.message, "action": $0.action.rawValue] },
             "claim_boundary": evicted

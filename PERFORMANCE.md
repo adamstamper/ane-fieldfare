@@ -35,6 +35,24 @@ Tried and rejected:
   `metal`, 16% slower on `hybrid-ane`, because the early reads compete with the
   layer's own reads.
 
+### Short prefills on the GPU
+
+The ANE needs every expert a chunk touches expanded to FP16, whatever the
+chunk's length, so a few new tokens cost nearly as much as hundreds. MacBook
+Air M4, 24 GB, macOS 27.3, `ANEFieldfareServer --drafter off`, warm, fresh
+`/v1/completions` prompts, median of three; the ANE series ran first:
+
+| Prompt tokens | ANE | GPU |
+| ---: | ---: | ---: |
+| 66 | 3.89 s | 0.67 s |
+| 261 | 5.24 s | 1.49 s |
+| 527 | 6.35 s | 2.36 s |
+| 1,132 | 4.73 s | 4.53 s |
+
+Chunks under 1,024 tokens now run their routed experts on the GPU. At 2k tokens
+and above the two were within the drift of this fanless machine, whose
+prefill slows by half again or more under sustained load, so longer chunks stay on the ANE.
+
 ## Decode: the OS file cache as the expert cache
 
 The runtime used to keep its own cache of 48 experts per layer (4.9 GB). It now
