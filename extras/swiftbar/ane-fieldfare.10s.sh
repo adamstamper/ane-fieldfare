@@ -20,7 +20,8 @@ mkdir -p "$STATE_DIR"
 if [ ! -f "$CONFIG" ]; then
     cat > "$CONFIG" <<'EOF'
 # ANE Fieldfare SwiftBar settings.
-# The menu edits BACKEND, DRAFTER, HOST, FAULT_POLICY, MAX_CONTEXT and LOG_PROMPTS. Edit the rest here.
+# The menu edits BACKEND, DRAFTER, HOST, FAULT_POLICY, MAX_CONTEXT, LOG_PROMPTS and KEEP_CACHE.
+# Edit the rest here.
 # Changes apply the next time the server starts.
 FIELDFARE_DIR="$HOME/ane-fieldfare"
 MODEL="$FIELDFARE_DIR/checkpoints/gturbo/gemma4.gturbo"
@@ -32,6 +33,8 @@ DRAFTER="auto"
 MAX_CONTEXT="65536"
 # Log full rendered prompts (system + tools + messages) to prompts.log: "on" or "off".
 LOG_PROMPTS="off"
+# Keep prompt-cache snapshots for the next start: "on" or "off". They contain your prompts' tokens.
+KEEP_CACHE="on"
 # Optional bearer token for /v1. Empty means no key is required.
 API_KEY=""
 # Any other ANEFieldfareServer flags, e.g. "--temperature 0 --max-queue 4"
@@ -41,6 +44,9 @@ fi
 
 # shellcheck source=/dev/null
 . "$CONFIG"
+
+# The server's default --kv-cache-dir.
+KV_CACHE_DIR="${KV_CACHE_DIR:-$HOME/Library/Caches/ane-fieldfare/kv}"
 
 SERVER_BIN="$FIELDFARE_DIR/.build/swift-hotpath/release/ANEFieldfareServer"
 CURL_HOST="$HOST"
@@ -58,6 +64,11 @@ build_args() {
           --fault-policy "$FAULT_POLICY" --max-context "$MAX_CONTEXT")
     [ "$DRAFTER" = "off" ] && ARGS+=(--drafter off)
     [ "${LOG_PROMPTS:-off}" = "on" ] && ARGS+=(--log-prompts "$PROMPT_LOG")
+    if [ "${KEEP_CACHE:-on}" = "off" ]; then
+        ARGS+=(--kv-cache-dir off)
+    else
+        ARGS+=(--kv-cache-dir "$KV_CACHE_DIR")
+    fi
     # shellcheck disable=SC2206
     [ -n "$EXTRA_ARGS" ] && ARGS+=($EXTRA_ARGS)
 }
@@ -164,6 +175,37 @@ test_server() {
     notify "ANE Fieldfare${tps:+ · $tps tok/s}${path:+ · $path}" "$text"
 }
 
+# Snapshot files only: finished (.kv) and unfinished (.tmp).
+cache_files() {
+    [ -d "$KV_CACHE_DIR" ] && find "$KV_CACHE_DIR" -maxdepth 1 -type f \( -name '*.kv' -o -name '*.tmp' \) "$@"
+}
+
+# Prints "<count> <size>", e.g. "3 2.1 GB"; "0 0 MB" when empty.
+cache_usage() {
+    cache_files -exec stat -f '%z' {} + 2>/dev/null | awk '
+        { n++; bytes += $1 }
+        END {
+            if (bytes >= 1e9) printf "%d %.1f GB\n", n, bytes / 1e9
+            else printf "%d %.0f MB\n", n, bytes / 1e6
+        }'
+}
+
+# Safe while the server runs: it notices the missing files on its next request.
+clear_cache() {
+    local count size
+    read -r count size <<<"$(cache_usage)"
+    cache_files -delete
+    if [ -n "$(cache_files)" ]; then
+        notify "ANE Fieldfare" "Some prompt cache files could not be deleted from $KV_CACHE_DIR"
+        return 1
+    fi
+    if [ "$count" = "0" ]; then
+        notify "ANE Fieldfare" "Prompt cache is already empty"
+    else
+        notify "ANE Fieldfare" "Cleared $size of prompt cache"
+    fi
+}
+
 set_option() {
     local key="$1" value="$2"
     case "$key=$value" in
@@ -173,6 +215,7 @@ set_option() {
         FAULT_POLICY=fail-closed|FAULT_POLICY=failover-metal) ;;
         MAX_CONTEXT=16384|MAX_CONTEXT=32768|MAX_CONTEXT=65536|MAX_CONTEXT=131072) ;;
         LOG_PROMPTS=on|LOG_PROMPTS=off) ;;
+        KEEP_CACHE=on|KEEP_CACHE=off) ;;
         *) return 1 ;;
     esac
     if grep -q "^$key=" "$CONFIG"; then
@@ -190,6 +233,7 @@ if [ -n "$1" ]; then
         restart) stop_server; sleep 0.5; start_server ;;
         test)    test_server ;;
         set)     set_option "$2" "$3" ;;
+        clear-cache) clear_cache ;;
         copy)    printf '%s' "$2" | pbcopy; notify "ANE Fieldfare" "Copied $2" ;;
     esac
     exit 0
@@ -279,6 +323,13 @@ if [ "$HOST" = "0.0.0.0" ]; then
     fi
 fi
 
+read -r cache_count cache_size <<<"$(cache_usage)"
+if [ "$cache_count" -gt 0 ]; then
+    echo "Clear Prompt Cache ($cache_size) | bash='$0' param1=clear-cache terminal=false refresh=true"
+else
+    echo "Prompt Cache Empty"
+fi
+
 tick() { [ "$1" = "$2" ] && echo "✓ " || echo "    "; }
 
 echo "Settings"
@@ -302,6 +353,9 @@ echo "---- $(tick "$MAX_CONTEXT" 131072)128k (131072) | bash='$0' param1=set par
 echo "-- Log Full Prompts"
 echo "---- $(tick "${LOG_PROMPTS:-off}" off)Off | bash='$0' param1=set param2=LOG_PROMPTS param3=off terminal=false refresh=true"
 echo "---- $(tick "${LOG_PROMPTS:-off}" on)On (prompts.log) | bash='$0' param1=set param2=LOG_PROMPTS param3=on terminal=false refresh=true"
+echo "-- Keep Prompt Cache Between Restarts"
+echo "---- $(tick "${KEEP_CACHE:-on}" on)On (faster first reply) | bash='$0' param1=set param2=KEEP_CACHE param3=on terminal=false refresh=true"
+echo "---- $(tick "${KEEP_CACHE:-on}" off)Off (delete when the server stops) | bash='$0' param1=set param2=KEEP_CACHE param3=off terminal=false refresh=true"
 echo "-----"
 echo "-- Port $PORT · context $MAX_CONTEXT$([ "${LOG_PROMPTS:-off}" = "on" ] && echo ' · prompt log on')$([ -n "$API_KEY" ] && echo ' · API key set') | size=12"
 echo "-- Edit Settings File… | bash=/usr/bin/open param1=-t param2='$CONFIG' terminal=false"

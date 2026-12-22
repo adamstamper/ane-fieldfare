@@ -23,5 +23,6 @@ On first run the script creates `.ane-fieldfare/config` beside itself with defau
 
 - Status indicator (running / busy / stopped), active model ID, and `/v1` base URL copy button
 - Start, Restart, and Stop controls
-- **Settings** submenu: Backend (`hybrid-ane` / `metal`), Speculative Drafter (`auto` / `off`), ANE Fault Policy (`failover-metal` / `fail-closed`), Context Window (`16k` / `32k` / `64k` / `128k`), Log Full Prompts (`off` / `on`), and Bind Address (`127.0.0.1` / `0.0.0.0`)
+- **Clear Prompt Cache**, showing the space the saved prompt cache takes. It is safe while the server runs; the chat in the server's memory stays until the server stops or another chat replaces it
+- **Settings** submenu: Backend (`hybrid-ane` / `metal`), Speculative Drafter (`auto` / `off`), ANE Fault Policy (`failover-metal` / `fail-closed`), Context Window (`16k` / `32k` / `64k` / `128k`), Log Full Prompts (`off` / `on`), Keep Prompt Cache Between Restarts (`on` / `off`), and Bind Address (`127.0.0.1` / `0.0.0.0`)
 - Quick links to open `server.log` in Console, open `prompts.log` when prompt logging is enabled, or open the project folder
